@@ -1,0 +1,6 @@
+{
+  "name": "Ideal Public School",
+  "description": "School Management System for Ideal Public School with Role-Based Dashboards, Student Account Control, Attendance, Fees, Exams, and Homework.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,379 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Google-authenticated device user profile (owner-isolated PII).",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID matching document ID." },
+        "displayName": { "type": "string", "description": "Google account display name." },
+        "email": { "type": "string", "description": "Google account email." },
+        "activeLoginId": { "type": "string", "description": "Currently active school login ID." },
+        "activeRole": { "type": "string", "enum": ["SUPER_ADMIN", "TEACHER", "STUDENT", "PARENT", "NONE"] },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Client must write FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Client must write FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "displayName", "createdAt", "updatedAt"]
+    },
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Trusted Super Admin UID registry.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "email": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "createdAt"]
+    },
+    "SchoolAccount": {
+      "title": "SchoolAccount",
+      "description": "Admin-created school login account credentials (salted SHA-256 hash, no PII).",
+      "type": "object",
+      "properties": {
+        "loginId": { "type": "string" },
+        "name": { "type": "string" },
+        "role": { "type": "string", "enum": ["SUPER_ADMIN", "TEACHER", "STUDENT", "PARENT"] },
+        "status": { "type": "string", "enum": ["ACTIVE", "INACTIVE", "BLOCKED", "SUSPENDED", "PERMANENTLY_DISABLED"] },
+        "passwordHash": { "type": "string" },
+        "linkedEntityId": { "type": "string" },
+        "ownerUid": { "type": "string" },
+        "schoolId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["loginId", "name", "role", "status", "passwordHash", "ownerUid", "schoolId", "createdAt", "updatedAt"]
+    },
+    "SchoolMember": {
+      "title": "SchoolMember",
+      "description": "Binds an authenticated Firebase UID to a verified Admin-created school account.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "loginId": { "type": "string" },
+        "role": { "type": "string", "enum": ["SUPER_ADMIN", "TEACHER", "STUDENT", "PARENT"] },
+        "linkedEntityId": { "type": "string" },
+        "classKey": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "loginId", "role", "createdAt", "updatedAt"]
+    },
+    "StudentProfile": {
+      "title": "StudentProfile",
+      "description": "Private student profile containing PII, strictly restricted to Admin or linked Student/Parent.",
+      "type": "object",
+      "properties": {
+        "admissionNumber": { "type": "string" },
+        "name": { "type": "string" },
+        "rollNumber": { "type": "string" },
+        "className": { "type": "string" },
+        "section": { "type": "string" },
+        "classKey": { "type": "string" },
+        "fatherName": { "type": "string" },
+        "motherName": { "type": "string" },
+        "dob": { "type": "string" },
+        "gender": { "type": "string" },
+        "mobileNumber": { "type": "string" },
+        "address": { "type": "string" },
+        "admissionDate": { "type": "string" },
+        "loginId": { "type": "string" },
+        "status": { "type": "string", "enum": ["ACTIVE", "INACTIVE", "BLOCKED", "SUSPENDED", "PERMANENTLY_DISABLED"] },
+        "ownerUid": { "type": "string" },
+        "schoolId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["admissionNumber", "name", "rollNumber", "className", "section", "classKey", "loginId", "status", "ownerUid", "schoolId", "createdAt", "updatedAt"]
+    },
+    "ClassRosterEntry": {
+      "title": "ClassRosterEntry",
+      "description": "Non-PII class roster entry used by Teachers for daily attendance and exam result entry.",
+      "type": "object",
+      "properties": {
+        "admissionNumber": { "type": "string" },
+        "name": { "type": "string" },
+        "rollNumber": { "type": "string" },
+        "className": { "type": "string" },
+        "section": { "type": "string" },
+        "classKey": { "type": "string" },
+        "loginId": { "type": "string" },
+        "status": { "type": "string", "enum": ["ACTIVE", "INACTIVE", "BLOCKED", "SUSPENDED", "PERMANENTLY_DISABLED"] },
+        "ownerUid": { "type": "string" },
+        "schoolId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["admissionNumber", "name", "rollNumber", "className", "section", "classKey", "loginId", "status", "ownerUid", "schoolId", "createdAt", "updatedAt"]
+    },
+    "TeacherDirectory": {
+      "title": "TeacherDirectory",
+      "description": "Non-PII teacher academic directory and class-teacher mapping.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "assignedClasses": { "type": "array" },
+        "assignedSubjects": { "type": "array" },
+        "classTeacherOf": { "type": "string" },
+        "loginId": { "type": "string" },
+        "status": { "type": "string", "enum": ["ACTIVE", "INACTIVE", "BLOCKED", "SUSPENDED", "PERMANENTLY_DISABLED"] },
+        "ownerUid": { "type": "string" },
+        "schoolId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "assignedClasses", "assignedSubjects", "loginId", "status", "ownerUid", "schoolId", "createdAt", "updatedAt"]
+    },
+    "Homework": {
+      "title": "Homework",
+      "description": "Class homework assigned by Teachers and viewed by Students/Parents.",
+      "type": "object",
+      "properties": {
+        "className": { "type": "string" },
+        "section": { "type": "string" },
+        "classKey": { "type": "string" },
+        "subject": { "type": "string" },
+        "title": { "type": "string" },
+        "description": { "type": "string" },
+        "assignedDate": { "type": "string" },
+        "submissionDate": { "type": "string" },
+        "teacherName": { "type": "string" },
+        "photoBase64": { "type": "string", "description": "Optional compressed JPEG Base64 photo attachment." },
+        "createdByUid": { "type": "string" },
+        "schoolId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["className", "section", "classKey", "subject", "title", "description", "assignedDate", "submissionDate", "teacherName", "createdByUid", "schoolId", "createdAt", "updatedAt"]
+    },
+    "DiaryEntry": {
+      "title": "DiaryEntry",
+      "description": "Daily school diary notes sent by Teachers to a class or specific student.",
+      "type": "object",
+      "properties": {
+        "className": { "type": "string" },
+        "section": { "type": "string" },
+        "classKey": { "type": "string" },
+        "studentId": { "type": "string" },
+        "studentName": { "type": "string" },
+        "title": { "type": "string" },
+        "message": { "type": "string" },
+        "date": { "type": "string" },
+        "teacherName": { "type": "string" },
+        "photoBase64": { "type": "string", "description": "Optional compressed JPEG Base64 photo attachment." },
+        "createdByUid": { "type": "string" },
+        "schoolId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["className", "section", "classKey", "studentId", "studentName", "title", "message", "date", "teacherName", "createdByUid", "schoolId", "createdAt", "updatedAt"]
+    },
+    "ExamResult": {
+      "title": "ExamResult",
+      "description": "Exam marks and grades published by Teachers for Students.",
+      "type": "object",
+      "properties": {
+        "studentId": { "type": "string" },
+        "studentName": { "type": "string" },
+        "examName": { "type": "string" },
+        "className": { "type": "string" },
+        "section": { "type": "string" },
+        "classKey": { "type": "string" },
+        "subject": { "type": "string" },
+        "maxMarks": { "type": "integer" },
+        "obtainedMarks": { "type": "integer" },
+        "grade": { "type": "string" },
+        "remarks": { "type": "string" },
+        "teacherName": { "type": "string" },
+        "photoBase64": { "type": "string", "description": "Optional compressed JPEG Base64 marksheet photo attachment." },
+        "createdByUid": { "type": "string" },
+        "schoolId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["studentId", "studentName", "examName", "className", "section", "classKey", "subject", "maxMarks", "obtainedMarks", "grade", "teacherName", "createdByUid", "schoolId", "createdAt", "updatedAt"]
+    },
+    "AttendanceRecord": {
+      "title": "AttendanceRecord",
+      "description": "Daily attendance status marked by Teachers.",
+      "type": "object",
+      "properties": {
+        "studentId": { "type": "string" },
+        "studentName": { "type": "string" },
+        "className": { "type": "string" },
+        "section": { "type": "string" },
+        "classKey": { "type": "string" },
+        "date": { "type": "string" },
+        "status": { "type": "string", "enum": ["PRESENT", "ABSENT", "LATE", "HALF_DAY"] },
+        "markedBy": { "type": "string" },
+        "createdByUid": { "type": "string" },
+        "schoolId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["studentId", "studentName", "className", "section", "classKey", "date", "status", "markedBy", "createdByUid", "schoolId", "createdAt", "updatedAt"]
+    },
+    "FeeRecord": {
+      "title": "FeeRecord",
+      "description": "Student fee billing and payment records managed by Admin.",
+      "type": "object",
+      "properties": {
+        "studentId": { "type": "string" },
+        "studentName": { "type": "string" },
+        "className": { "type": "string" },
+        "feeType": { "type": "string" },
+        "totalAmount": { "type": "number" },
+        "paidAmount": { "type": "number" },
+        "dueDate": { "type": "string" },
+        "status": { "type": "string", "enum": ["PENDING", "PAID", "OVERDUE"] },
+        "photoBase64": { "type": "string", "description": "Optional compressed JPEG Base64 fee receipt/slip photo attachment." },
+        "createdByUid": { "type": "string" },
+        "schoolId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["studentId", "studentName", "className", "feeType", "totalAmount", "paidAmount", "dueDate", "status", "createdByUid", "schoolId", "createdAt", "updatedAt"]
+    },
+    "Notice": {
+      "title": "Notice",
+      "description": "Official school notices published by Admin.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string" },
+        "content": { "type": "string" },
+        "targetAudience": { "type": "string", "enum": ["ALL", "STUDENTS", "TEACHERS", "PARENTS"] },
+        "date": { "type": "string" },
+        "author": { "type": "string" },
+        "createdByUid": { "type": "string" },
+        "schoolId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "content", "targetAudience", "date", "author", "createdByUid", "schoolId", "createdAt", "updatedAt"]
+    },
+    "LeaveRequest": {
+      "title": "LeaveRequest",
+      "description": "Student leave applications reviewed by Class Teacher or Admin.",
+      "type": "object",
+      "properties": {
+        "studentId": { "type": "string" },
+        "studentName": { "type": "string" },
+        "className": { "type": "string" },
+        "section": { "type": "string" },
+        "classKey": { "type": "string" },
+        "fromDate": { "type": "string" },
+        "toDate": { "type": "string" },
+        "reason": { "type": "string" },
+        "status": { "type": "string", "enum": ["PENDING", "APPROVED", "REJECTED"] },
+        "reviewedBy": { "type": "string" },
+        "applicantUid": { "type": "string" },
+        "schoolId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["studentId", "studentName", "className", "section", "classKey", "fromDate", "toDate", "reason", "status", "applicantUid", "schoolId", "createdAt", "updatedAt"]
+    },
+    "TeacherLeaveRequest": {
+      "title": "TeacherLeaveRequest",
+      "description": "Teacher self-leave applications reviewed by Admin.",
+      "type": "object",
+      "properties": {
+        "teacherId": { "type": "string" },
+        "teacherName": { "type": "string" },
+        "teacherLoginId": { "type": "string" },
+        "classTeacherOf": { "type": "string" },
+        "fromDate": { "type": "string" },
+        "toDate": { "type": "string" },
+        "reason": { "type": "string" },
+        "status": { "type": "string", "enum": ["PENDING", "APPROVED", "REJECTED"] },
+        "reviewedBy": { "type": "string" },
+        "applicantUid": { "type": "string" },
+        "schoolId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["teacherId", "teacherName", "teacherLoginId", "fromDate", "toDate", "reason", "status", "applicantUid", "schoolId", "createdAt", "updatedAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable security and administrative audit logs.",
+      "type": "object",
+      "properties": {
+        "action": { "type": "string" },
+        "performedBy": { "type": "string" },
+        "targetUser": { "type": "string" },
+        "details": { "type": "string" },
+        "actorUid": { "type": "string" },
+        "schoolId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["action", "performedBy", "targetUser", "details", "actorUid", "schoolId", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Owner-isolated Google user profile."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Trusted Super Admin UID registry."
+    },
+    "/school_accounts/{loginId}": {
+      "schema": { "$ref": "#/entities/SchoolAccount" },
+      "description": "Admin-managed school login IDs and salted SHA-256 password hashes."
+    },
+    "/school_members/{userId}": {
+      "schema": { "$ref": "#/entities/SchoolMember" },
+      "description": "Verified mapping from Firebase Auth UID to Admin-issued school account."
+    },
+    "/students/{studentId}": {
+      "schema": { "$ref": "#/entities/StudentProfile" },
+      "description": "Private student profile with PII (Admin or linked student/parent only)."
+    },
+    "/class_rosters/{studentId}": {
+      "schema": { "$ref": "#/entities/ClassRosterEntry" },
+      "description": "Non-PII class roster for Teachers and Admin."
+    },
+    "/teachers/{teacherId}": {
+      "schema": { "$ref": "#/entities/TeacherDirectory" },
+      "description": "Non-PII teacher academic directory and class teacher assignment."
+    },
+    "/homework/{homeworkId}": {
+      "schema": { "$ref": "#/entities/Homework" },
+      "description": "Class homework published by Teachers."
+    },
+    "/diary_entries/{diaryId}": {
+      "schema": { "$ref": "#/entities/DiaryEntry" },
+      "description": "Daily diary remarks sent by Teachers to classes or students."
+    },
+    "/exam_results/{resultId}": {
+      "schema": { "$ref": "#/entities/ExamResult" },
+      "description": "Exam results published by Teachers."
+    },
+    "/attendance/{recordId}": {
+      "schema": { "$ref": "#/entities/AttendanceRecord" },
+      "description": "Daily student attendance records marked by Teachers."
+    },
+    "/fees/{feeId}": {
+      "schema": { "$ref": "#/entities/FeeRecord" },
+      "description": "Student fee records managed by Admin."
+    },
+    "/notices/{noticeId}": {
+      "schema": { "$ref": "#/entities/Notice" },
+      "description": "Official school notices published by Admin."
+    },
+    "/leave_requests/{leaveId}": {
+      "schema": { "$ref": "#/entities/LeaveRequest" },
+      "description": "Student leave requests reviewed by Teachers or Admin."
+    },
+    "/teacher_leaves/{leaveId}": {
+      "schema": { "$ref": "#/entities/TeacherLeaveRequest" },
+      "description": "Teacher self-leave applications reviewed by Admin."
+    },
+    "/audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Immutable administrative and security audit trail."
+    }
+  }
+}
