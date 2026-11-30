@@ -134,6 +134,62 @@ fun onGoogleSignInClicked(
     }
 }
 
+suspend fun ensureGoogleSession(
+    context: Context,
+    credentialManager: CredentialManager
+): Result<FirebaseUser> {
+    Firebase.auth.currentUser?.let { return Result.success(it) }
+    val clientId = try {
+        context.getString(R.string.default_web_client_id)
+    } catch (e: Exception) {
+        return Result.failure(e)
+    }
+    val activity = context.findActivity()
+        ?: return Result.failure(IllegalStateException("Unable to connect without an active Activity."))
+
+    // 1. Try silent sign-in with previously authorized account first
+    val silentOption = GetGoogleIdOption.Builder()
+        .setFilterByAuthorizedAccounts(true)
+        .setServerClientId(clientId)
+        .setAutoSelectEnabled(true)
+        .build()
+    try {
+        val cred = credentialManager.getCredential(
+            activity,
+            GetCredentialRequest.Builder().addCredentialOption(silentOption).build()
+        ).credential
+        if (cred is CustomCredential && cred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
+            val token = GoogleIdTokenCredential.createFrom(cred.data).idToken
+            val authRes = Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
+            authRes.user?.let { return Result.success(it) }
+        }
+    } catch (_: Exception) {
+        // Fall through to one-time account selection on a brand-new device
+    }
+
+    // 2. First time on this device: prompt Google account selection once so Firebase backend connects
+    return try {
+        val signInOption = GetSignInWithGoogleOption.Builder(serverClientId = clientId).build()
+        val cred = credentialManager.getCredential(
+            activity,
+            GetCredentialRequest.Builder().addCredentialOption(signInOption).build()
+        ).credential
+        if (cred is CustomCredential && cred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
+            val token = GoogleIdTokenCredential.createFrom(cred.data).idToken
+            val authRes = Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
+            val user = authRes.user
+            if (user != null) Result.success(user) else Result.failure(IllegalStateException("Authentication failed."))
+        } else {
+            Result.failure(IllegalStateException("Unexpected credential type received."))
+        }
+    } catch (e: GetCredentialCancellationException) {
+        Result.failure(e)
+    } catch (e: Exception) {
+        Log.e(AUTH_TAG, "ensureGoogleSession failed", e)
+        Result.failure(e)
+    }
+}
+
 fun signOutGoogle(
     credentialManager: CredentialManager,
     scope: CoroutineScope,

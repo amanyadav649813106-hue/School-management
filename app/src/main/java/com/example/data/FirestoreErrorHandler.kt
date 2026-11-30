@@ -1,6 +1,7 @@
 package com.example.data
 
 import android.util.Log
+import com.example.BuildConfig
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
@@ -14,6 +15,14 @@ enum class OperationType(val value: String) {
     LIST("list"),
     GET("get"),
     WRITE("write"),
+}
+
+private fun redactEmailForLog(email: String?): String? {
+    if (email.isNullOrBlank()) return null
+    if (BuildConfig.DEBUG) return email
+    val at = email.indexOf('@')
+    if (at <= 1) return "***"
+    return "${email.first()}***${email.substring(at)}"
 }
 
 fun handleFirestoreError(
@@ -36,13 +45,13 @@ fun handleFirestoreError(
     val providerInfoList = currentUser?.providerData?.map { provider ->
         JSONObject().apply {
             put("providerId", provider.providerId)
-            put("email", provider.email)
+            put("email", redactEmailForLog(provider.email))
         }
     } ?: emptyList()
 
     val authInfoJson = JSONObject().apply {
         put("userId", currentUser?.uid)
-        put("email", currentUser?.email)
+        put("email", redactEmailForLog(currentUser?.email))
         put("emailVerified", currentUser?.isEmailVerified)
         put("tenantId", currentUser?.tenantId)
         put("providerInfo", JSONArray(providerInfoList))

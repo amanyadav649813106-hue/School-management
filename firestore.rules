@@ -20,6 +20,10 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isValidHex64(val) {
+      return val is string && val.size() == 64 && val.matches('^[a-fA-F0-9]{64}$');
+    }
+
     function incoming() {
       return request.resource.data;
     }
@@ -36,34 +40,69 @@ service cloud.firestore {
         request.auth.token.email_verified == true;
     }
 
-    // Non-list helper (uses exists() — never call inside allow list)
     function isAdmin() {
       return isBootstrappedAdmin() ||
         (isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
     }
 
+    function memberPath() {
+      return /databases/$(database)/documents/school_members/$(request.auth.uid);
+    }
+
+    function hasMemberDoc() {
+      return isSignedIn() && exists(memberPath());
+    }
+
+    function memberData() {
+      return get(memberPath()).data;
+    }
+
+    function credPath(key) {
+      return /databases/$(database)/documents/school_credentials/$(key);
+    }
+
+    // Verifies the member's bound credential still exists and is ACTIVE on the server
+    // (enables instant server-side revocation when Admin blocks/deletes/resets an account)
+    function isMemberCredentialActive() {
+      return hasMemberDoc() &&
+        ('credentialKey' in memberData()) &&
+        isValidHex64(memberData().credentialKey) &&
+        exists(credPath(memberData().credentialKey)) &&
+        get(credPath(memberData().credentialKey)).data.status == 'ACTIVE' &&
+        get(credPath(memberData().credentialKey)).data.loginId == memberData().loginId &&
+        get(credPath(memberData().credentialKey)).data.role == memberData().role;
+    }
+
+    function isVerifiedSchoolMember() {
+      return isMemberCredentialActive();
+    }
+
     function isVerifiedTeacher() {
-      return isSignedIn() &&
-        exists(/databases/$(database)/documents/school_members/$(request.auth.uid)) &&
-        get(/databases/$(database)/documents/school_members/$(request.auth.uid)).data.role == 'TEACHER';
+      return isMemberCredentialActive() && memberData().role == 'TEACHER';
     }
 
     function isVerifiedStudentOrParent() {
-      return isSignedIn() &&
-        exists(/databases/$(database)/documents/school_members/$(request.auth.uid)) &&
-        get(/databases/$(database)/documents/school_members/$(request.auth.uid)).data.role in ['STUDENT', 'PARENT'];
+      return isMemberCredentialActive() && memberData().role in ['STUDENT', 'PARENT'];
+    }
+
+    function myLinkedEntityId() {
+      return memberData().linkedEntityId;
+    }
+
+    function myClassKey() {
+      return memberData().classKey;
     }
 
     function isLinkedStudent(studentId) {
-      return isSignedIn() &&
-        exists(/databases/$(database)/documents/school_members/$(request.auth.uid)) &&
-        get(/databases/$(database)/documents/school_members/$(request.auth.uid)).data.linkedEntityId == studentId;
+      return isVerifiedStudentOrParent() &&
+        ('linkedEntityId' in memberData()) &&
+        memberData().linkedEntityId == studentId;
     }
 
     function isMyClass(classKey) {
-      return isSignedIn() &&
-        exists(/databases/$(database)/documents/school_members/$(request.auth.uid)) &&
-        get(/databases/$(database)/documents/school_members/$(request.auth.uid)).data.classKey == classKey;
+      return isVerifiedStudentOrParent() &&
+        ('classKey' in memberData()) &&
+        memberData().classKey == classKey;
     }
 
     function isValidPhoto(data) {
@@ -102,11 +141,28 @@ service cloud.firestore {
 
     function isValidSchoolAccount(data) {
       return data.loginId is string && data.loginId.size() >= 3 && data.loginId.size() <= 64 &&
+        data.loginId.matches('^[A-Z0-9_\\-]+$') &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
         data.role is string && isValidRole(data.role) &&
         data.status is string && isValidAccountStatus(data.status) &&
-        data.passwordHash is string && data.passwordHash.size() == 64 &&
+        isValidHex64(data.passwordHash) &&
+        (!('credentialKey' in data) || data.credentialKey == null || isValidHex64(data.credentialKey)) &&
         (!('linkedEntityId' in data) || data.linkedEntityId == null || (data.linkedEntityId is string && data.linkedEntityId.size() <= 128)) &&
+        (!('classKey' in data) || data.classKey == null || (data.classKey is string && data.classKey.size() <= 32)) &&
+        data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+        data.schoolId == 'ideal_public_school_patna' &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidSchoolCredential(data) {
+      return data.loginId is string && data.loginId.size() >= 3 && data.loginId.size() <= 64 &&
+        data.loginId.matches('^[A-Z0-9_\\-]+$') &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.role is string && isValidRole(data.role) &&
+        data.status is string && isValidAccountStatus(data.status) &&
+        (!('linkedEntityId' in data) || data.linkedEntityId == null || (data.linkedEntityId is string && data.linkedEntityId.size() <= 128)) &&
+        (!('classKey' in data) || data.classKey == null || (data.classKey is string && data.classKey.size() <= 32)) &&
         data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
         data.schoolId == 'ideal_public_school_patna' &&
         isValidTimestamp(data.createdAt) &&
@@ -117,10 +173,29 @@ service cloud.firestore {
       return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
         data.loginId is string && data.loginId.size() >= 3 && data.loginId.size() <= 64 &&
         data.role is string && isValidRole(data.role) &&
+        (!('credentialKey' in data) || data.credentialKey == null || isValidHex64(data.credentialKey)) &&
         (!('linkedEntityId' in data) || data.linkedEntityId == null || (data.linkedEntityId is string && data.linkedEntityId.size() <= 128)) &&
         (!('classKey' in data) || data.classKey == null || (data.classKey is string && data.classKey.size() <= 32)) &&
         isValidTimestamp(data.createdAt) &&
         isValidTimestamp(data.updatedAt);
+    }
+
+    function matchesVerifiedCredential(data) {
+      return data.role != 'SUPER_ADMIN' &&
+        ('credentialKey' in data) &&
+        isValidHex64(data.credentialKey) &&
+        exists(credPath(data.credentialKey)) &&
+        get(credPath(data.credentialKey)).data.loginId == data.loginId &&
+        get(credPath(data.credentialKey)).data.role == data.role &&
+        get(credPath(data.credentialKey)).data.status == 'ACTIVE' &&
+        (
+          !('linkedEntityId' in get(credPath(data.credentialKey)).data) ||
+          (('linkedEntityId' in data) && data.linkedEntityId == get(credPath(data.credentialKey)).data.linkedEntityId)
+        ) &&
+        (
+          !('classKey' in get(credPath(data.credentialKey)).data) ||
+          (('classKey' in data) && data.classKey == get(credPath(data.credentialKey)).data.classKey)
+        );
     }
 
     function isValidStudentProfile(data) {
@@ -345,15 +420,15 @@ service cloud.firestore {
       allow update, delete: if isSignedIn() && isValidId(userId) && isBootstrappedAdmin();
     }
 
-    // 3. School Accounts (Admin-managed credentials; exact-ID lookup for login, no public list)
+    // 3. School Accounts (STRICTLY ADMIN-ONLY: password hashes are never exposed to Students/Teachers)
     match /school_accounts/{loginId} {
-      allow get: if isSignedIn() && isValidId(loginId);
-      allow list: if isSignedIn() && (isBootstrappedAdmin() || resource.data.ownerUid == request.auth.uid);
+      allow get: if isSignedIn() && isValidId(loginId) && isAdmin();
+      allow list: if isSignedIn() && (isBootstrappedAdmin() || (isAdmin() && resource.data.ownerUid == request.auth.uid));
       allow create: if isSignedIn() && isValidId(loginId) &&
         incoming().loginId == loginId &&
         incoming().ownerUid == request.auth.uid &&
         incoming().keys().hasAll(['loginId', 'name', 'role', 'status', 'passwordHash', 'ownerUid', 'schoolId', 'createdAt', 'updatedAt']) &&
-        incoming().keys().hasOnly(['loginId', 'name', 'role', 'status', 'passwordHash', 'linkedEntityId', 'ownerUid', 'schoolId', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['loginId', 'name', 'role', 'status', 'passwordHash', 'credentialKey', 'linkedEntityId', 'classKey', 'ownerUid', 'schoolId', 'createdAt', 'updatedAt']) &&
         isValidSchoolAccount(incoming()) &&
         isAdmin();
       allow update: if isSignedIn() && isValidId(loginId) &&
@@ -364,49 +439,55 @@ service cloud.firestore {
         incoming().ownerUid == existing().ownerUid &&
         incoming().schoolId == existing().schoolId &&
         incoming().createdAt == existing().createdAt &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'status', 'passwordHash', 'linkedEntityId', 'updatedAt']);
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'status', 'passwordHash', 'credentialKey', 'linkedEntityId', 'classKey', 'updatedAt']);
       allow delete: if isSignedIn() && isValidId(loginId) && isAdmin() && loginId != 'ADM001';
     }
 
-    // 4. Verified School Members (links Firebase UID to verified Admin-created role)
+    // 4. Non-Enumerable Cryptographic Credential Proofs (keyed by 256-bit credentialKey derived from Login ID + PBKDF2(Password))
+    match /school_credentials/{credentialKey} {
+      allow get: if isSignedIn() && isValidHex64(credentialKey);
+      allow list: if isSignedIn() && isBootstrappedAdmin();
+      allow create: if isSignedIn() && isValidHex64(credentialKey) &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().keys().hasAll(['loginId', 'name', 'role', 'status', 'ownerUid', 'schoolId', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['loginId', 'name', 'role', 'status', 'linkedEntityId', 'classKey', 'ownerUid', 'schoolId', 'createdAt', 'updatedAt']) &&
+        isValidSchoolCredential(incoming()) &&
+        isAdmin();
+      allow update: if isSignedIn() && isValidHex64(credentialKey) &&
+        isValidSchoolCredential(incoming()) &&
+        isAdmin() &&
+        incoming().loginId == existing().loginId &&
+        incoming().role == existing().role &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().schoolId == existing().schoolId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'status', 'linkedEntityId', 'classKey', 'updatedAt']);
+      allow delete: if isSignedIn() && isValidHex64(credentialKey) && isAdmin();
+    }
+
+    // 5. Verified School Members (links Firebase UID ONLY after server proves knowledge of valid active credentialKey)
     match /school_members/{userId} {
       allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
       allow list: if isSignedIn() && (isBootstrappedAdmin() || resource.data.userId == request.auth.uid);
       allow create: if isSignedIn() && isValidId(userId) && isOwner(userId) &&
         incoming().userId == request.auth.uid &&
         incoming().keys().hasAll(['userId', 'loginId', 'role', 'createdAt', 'updatedAt']) &&
-        incoming().keys().hasOnly(['userId', 'loginId', 'role', 'linkedEntityId', 'classKey', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'loginId', 'role', 'credentialKey', 'linkedEntityId', 'classKey', 'createdAt', 'updatedAt']) &&
         isValidSchoolMember(incoming()) &&
-        (
-          isAdmin() ||
-          (
-            incoming().role != 'SUPER_ADMIN' &&
-            exists(/databases/$(database)/documents/school_accounts/$(incoming().loginId)) &&
-            get(/databases/$(database)/documents/school_accounts/$(incoming().loginId)).data.role == incoming().role &&
-            get(/databases/$(database)/documents/school_accounts/$(incoming().loginId)).data.status == 'ACTIVE'
-          )
-        );
+        (isAdmin() || matchesVerifiedCredential(incoming()));
       allow update: if isSignedIn() && isValidId(userId) && isValidSchoolMember(incoming()) &&
         isOwner(userId) &&
         incoming().userId == existing().userId &&
         incoming().createdAt == existing().createdAt &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['loginId', 'role', 'linkedEntityId', 'classKey', 'updatedAt']) &&
-        (
-          isAdmin() ||
-          (
-            incoming().role != 'SUPER_ADMIN' &&
-            exists(/databases/$(database)/documents/school_accounts/$(incoming().loginId)) &&
-            get(/databases/$(database)/documents/school_accounts/$(incoming().loginId)).data.role == incoming().role &&
-            get(/databases/$(database)/documents/school_accounts/$(incoming().loginId)).data.status == 'ACTIVE'
-          )
-        );
+        incoming().diff(existing()).affectedKeys().hasOnly(['loginId', 'role', 'credentialKey', 'linkedEntityId', 'classKey', 'updatedAt']) &&
+        (isAdmin() || matchesVerifiedCredential(incoming()));
       allow delete: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
     }
 
-    // 5. Private Student Profiles (PII strictly restricted to Admin or linked Student/Parent)
+    // 6. Private Student Profiles (PII strictly restricted to Admin or linked Student/Parent)
     match /students/{studentId} {
       allow get: if isSignedIn() && isValidId(studentId) && (isAdmin() || isLinkedStudent(studentId));
-      allow list: if isSignedIn() && (isBootstrappedAdmin() || resource.data.ownerUid == request.auth.uid);
+      allow list: if isSignedIn() && (isBootstrappedAdmin() || (isAdmin() && resource.data.ownerUid == request.auth.uid));
       allow create: if isSignedIn() && isValidId(studentId) &&
         incoming().ownerUid == request.auth.uid &&
         incoming().keys().hasAll(['admissionNumber', 'name', 'rollNumber', 'className', 'section', 'classKey', 'loginId', 'status', 'ownerUid', 'schoolId', 'createdAt', 'updatedAt']) &&
@@ -423,10 +504,10 @@ service cloud.firestore {
       allow delete: if isSignedIn() && isValidId(studentId) && isAdmin();
     }
 
-    // 6. Non-PII Class Rosters (for Teachers and Admin; students can only get own roster entry)
+    // 7. Non-PII Class Rosters (strictly for Teachers and Admin; students can only get own roster entry)
     match /class_rosters/{studentId} {
       allow get: if isSignedIn() && isValidId(studentId) && (isAdmin() || isVerifiedTeacher() || isLinkedStudent(studentId));
-      allow list: if isSignedIn() && (isBootstrappedAdmin() || resource.data.schoolId == 'ideal_public_school_patna');
+      allow list: if isSignedIn() && (isAdmin() || isVerifiedTeacher());
       allow create: if isSignedIn() && isValidId(studentId) &&
         incoming().ownerUid == request.auth.uid &&
         incoming().keys().hasAll(['admissionNumber', 'name', 'rollNumber', 'className', 'section', 'classKey', 'loginId', 'status', 'ownerUid', 'schoolId', 'createdAt', 'updatedAt']) &&
@@ -443,10 +524,10 @@ service cloud.firestore {
       allow delete: if isSignedIn() && isValidId(studentId) && isAdmin();
     }
 
-    // 7. Teacher Directory (Non-PII class teacher mapping)
+    // 8. Teacher Directory (Non-PII class teacher mapping; verified school members only)
     match /teachers/{teacherId} {
-      allow get: if isSignedIn() && isValidId(teacherId);
-      allow list: if isSignedIn() && (isBootstrappedAdmin() || resource.data.schoolId == 'ideal_public_school_patna');
+      allow get: if isSignedIn() && isValidId(teacherId) && (isAdmin() || isVerifiedSchoolMember());
+      allow list: if isSignedIn() && (isAdmin() || isVerifiedSchoolMember());
       allow create: if isSignedIn() && isValidId(teacherId) &&
         incoming().ownerUid == request.auth.uid &&
         incoming().keys().hasAll(['name', 'assignedClasses', 'assignedSubjects', 'loginId', 'status', 'ownerUid', 'schoolId', 'createdAt', 'updatedAt']) &&
@@ -463,10 +544,10 @@ service cloud.firestore {
       allow delete: if isSignedIn() && isValidId(teacherId) && isAdmin();
     }
 
-    // 8. Homework (Teachers & Admin publish; Students can ONLY view their own class homework)
+    // 9. Homework (Teachers & Admin publish; Students STRICTLY isolated to own classKey on both get & list)
     match /homework/{homeworkId} {
       allow get: if isSignedIn() && isValidId(homeworkId) && (isAdmin() || isVerifiedTeacher() || isMyClass(existing().classKey));
-      allow list: if isSignedIn() && (isBootstrappedAdmin() || resource.data.createdByUid == request.auth.uid || resource.data.schoolId == 'ideal_public_school_patna');
+      allow list: if isSignedIn() && (isAdmin() || isVerifiedTeacher() || (isVerifiedStudentOrParent() && resource.data.classKey == myClassKey()));
       allow create: if isSignedIn() && isValidId(homeworkId) &&
         incoming().createdByUid == request.auth.uid &&
         incoming().keys().hasAll(['className', 'section', 'classKey', 'subject', 'title', 'description', 'assignedDate', 'submissionDate', 'teacherName', 'createdByUid', 'schoolId', 'createdAt', 'updatedAt']) &&
@@ -483,12 +564,18 @@ service cloud.firestore {
       allow delete: if isSignedIn() && isValidId(homeworkId) && (isAdmin() || (isVerifiedTeacher() && existing().createdByUid == request.auth.uid));
     }
 
-    // 9. Diary Entries (Teachers & Admin publish; Students can ONLY view own class/personal diary)
+    // 10. Diary Entries (Teachers & Admin publish; Students STRICTLY isolated to own class-wide OR personal diary on both get & list)
     match /diary_entries/{diaryId} {
       allow get: if isSignedIn() && isValidId(diaryId) &&
         (isAdmin() || isVerifiedTeacher() ||
-          (isMyClass(existing().classKey) && (existing().studentId == '' || isLinkedStudent(existing().studentId))));
-      allow list: if isSignedIn() && (isBootstrappedAdmin() || resource.data.createdByUid == request.auth.uid || resource.data.schoolId == 'ideal_public_school_patna');
+          (isMyClass(existing().classKey) && existing().studentId == '') ||
+          isLinkedStudent(existing().studentId));
+      allow list: if isSignedIn() && (
+        isAdmin() ||
+        isVerifiedTeacher() ||
+        (isVerifiedStudentOrParent() && resource.data.classKey == myClassKey() && resource.data.studentId == '') ||
+        (isVerifiedStudentOrParent() && resource.data.studentId == myLinkedEntityId())
+      );
       allow create: if isSignedIn() && isValidId(diaryId) &&
         incoming().createdByUid == request.auth.uid &&
         incoming().keys().hasAll(['className', 'section', 'classKey', 'studentId', 'studentName', 'title', 'message', 'date', 'teacherName', 'createdByUid', 'schoolId', 'createdAt', 'updatedAt']) &&
@@ -505,10 +592,10 @@ service cloud.firestore {
       allow delete: if isSignedIn() && isValidId(diaryId) && (isAdmin() || (isVerifiedTeacher() && existing().createdByUid == request.auth.uid));
     }
 
-    // 10. Exam Results (Teachers & Admin publish; Students can ONLY view their own results)
+    // 11. Exam Results (Teachers & Admin publish; Students STRICTLY isolated to own studentId on both get & list)
     match /exam_results/{resultId} {
       allow get: if isSignedIn() && isValidId(resultId) && (isAdmin() || isVerifiedTeacher() || isLinkedStudent(existing().studentId));
-      allow list: if isSignedIn() && (isBootstrappedAdmin() || resource.data.createdByUid == request.auth.uid || resource.data.schoolId == 'ideal_public_school_patna');
+      allow list: if isSignedIn() && (isAdmin() || isVerifiedTeacher() || (isVerifiedStudentOrParent() && resource.data.studentId == myLinkedEntityId()));
       allow create: if isSignedIn() && isValidId(resultId) &&
         incoming().createdByUid == request.auth.uid &&
         incoming().keys().hasAll(['studentId', 'studentName', 'examName', 'className', 'section', 'classKey', 'subject', 'maxMarks', 'obtainedMarks', 'grade', 'teacherName', 'createdByUid', 'schoolId', 'createdAt', 'updatedAt']) &&
@@ -525,10 +612,10 @@ service cloud.firestore {
       allow delete: if isSignedIn() && isValidId(resultId) && (isAdmin() || (isVerifiedTeacher() && existing().createdByUid == request.auth.uid));
     }
 
-    // 11. Attendance Records (Teachers & Admin mark; Students can ONLY view their own attendance)
+    // 12. Attendance Records (Teachers & Admin mark; Students STRICTLY isolated to own studentId on both get & list)
     match /attendance/{recordId} {
       allow get: if isSignedIn() && isValidId(recordId) && (isAdmin() || isVerifiedTeacher() || isLinkedStudent(existing().studentId));
-      allow list: if isSignedIn() && (isBootstrappedAdmin() || resource.data.createdByUid == request.auth.uid || resource.data.schoolId == 'ideal_public_school_patna');
+      allow list: if isSignedIn() && (isAdmin() || isVerifiedTeacher() || (isVerifiedStudentOrParent() && resource.data.studentId == myLinkedEntityId()));
       allow create: if isSignedIn() && isValidId(recordId) &&
         incoming().createdByUid == request.auth.uid &&
         incoming().keys().hasAll(['studentId', 'studentName', 'className', 'section', 'classKey', 'date', 'status', 'markedBy', 'createdByUid', 'schoolId', 'createdAt', 'updatedAt']) &&
@@ -545,10 +632,10 @@ service cloud.firestore {
       allow delete: if isSignedIn() && isValidId(recordId) && isAdmin();
     }
 
-    // 12. Fee Records (Admin manages; Students can ONLY view their own fee records)
+    // 13. Fee Records (Admin manages; Students STRICTLY isolated to own studentId on both get & list; Teachers cannot view fees)
     match /fees/{feeId} {
       allow get: if isSignedIn() && isValidId(feeId) && (isAdmin() || isLinkedStudent(existing().studentId));
-      allow list: if isSignedIn() && (isBootstrappedAdmin() || resource.data.createdByUid == request.auth.uid || resource.data.schoolId == 'ideal_public_school_patna');
+      allow list: if isSignedIn() && (isAdmin() || (isVerifiedStudentOrParent() && resource.data.studentId == myLinkedEntityId()));
       allow create: if isSignedIn() && isValidId(feeId) &&
         incoming().createdByUid == request.auth.uid &&
         incoming().keys().hasAll(['studentId', 'studentName', 'className', 'feeType', 'totalAmount', 'paidAmount', 'dueDate', 'status', 'createdByUid', 'schoolId', 'createdAt', 'updatedAt']) &&
@@ -565,10 +652,10 @@ service cloud.firestore {
       allow delete: if isSignedIn() && isValidId(feeId) && isAdmin();
     }
 
-    // 13. Notices (Admin publishes; school members read)
+    // 14. Notices (Admin publishes; verified school members only)
     match /notices/{noticeId} {
-      allow get: if isSignedIn() && isValidId(noticeId);
-      allow list: if isSignedIn() && (isBootstrappedAdmin() || resource.data.schoolId == 'ideal_public_school_patna');
+      allow get: if isSignedIn() && isValidId(noticeId) && (isAdmin() || isVerifiedSchoolMember());
+      allow list: if isSignedIn() && (isAdmin() || isVerifiedSchoolMember());
       allow create: if isSignedIn() && isValidId(noticeId) &&
         incoming().createdByUid == request.auth.uid &&
         incoming().keys().hasAll(['title', 'content', 'targetAudience', 'date', 'author', 'createdByUid', 'schoolId', 'createdAt', 'updatedAt']) &&
@@ -585,10 +672,10 @@ service cloud.firestore {
       allow delete: if isSignedIn() && isValidId(noticeId) && isAdmin();
     }
 
-    // 14. Student Leave Requests (Student can ONLY submit PENDING leave for OWN studentId; Teacher/Admin approves or rejects)
+    // 15. Student Leave Requests (Student can ONLY submit PENDING leave for OWN studentId & read OWN leaves)
     match /leave_requests/{leaveId} {
       allow get: if isSignedIn() && isValidId(leaveId) && (isAdmin() || isVerifiedTeacher() || isLinkedStudent(existing().studentId));
-      allow list: if isSignedIn() && (isBootstrappedAdmin() || resource.data.applicantUid == request.auth.uid || resource.data.schoolId == 'ideal_public_school_patna');
+      allow list: if isSignedIn() && (isAdmin() || isVerifiedTeacher() || (isVerifiedStudentOrParent() && resource.data.studentId == myLinkedEntityId()));
       allow create: if isSignedIn() && isValidId(leaveId) &&
         incoming().applicantUid == request.auth.uid &&
         incoming().status == 'PENDING' &&
@@ -609,10 +696,10 @@ service cloud.firestore {
       allow delete: if isSignedIn() && isValidId(leaveId) && isAdmin();
     }
 
-    // 15. Teacher Self-Leave Requests (Teacher submits PENDING; Admin approves or rejects; owner-isolated list)
+    // 16. Teacher Self-Leave Requests (Teacher submits PENDING; Admin approves or rejects; owner-isolated list)
     match /teacher_leaves/{leaveId} {
-      allow get: if isSignedIn() && isValidId(leaveId) && (isAdmin() || existing().applicantUid == request.auth.uid);
-      allow list: if isSignedIn() && (isBootstrappedAdmin() || resource.data.applicantUid == request.auth.uid);
+      allow get: if isSignedIn() && isValidId(leaveId) && (isAdmin() || (isVerifiedTeacher() && existing().applicantUid == request.auth.uid));
+      allow list: if isSignedIn() && (isAdmin() || (isVerifiedTeacher() && resource.data.applicantUid == request.auth.uid));
       allow create: if isSignedIn() && isValidId(leaveId) &&
         incoming().applicantUid == request.auth.uid &&
         incoming().status == 'PENDING' &&
@@ -628,14 +715,15 @@ service cloud.firestore {
         incoming().schoolId == existing().schoolId &&
         incoming().createdAt == existing().createdAt &&
         incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedBy', 'updatedAt']);
-      allow delete: if isSignedIn() && isValidId(leaveId) && (isAdmin() || (existing().applicantUid == request.auth.uid && existing().status == 'PENDING'));
+      allow delete: if isSignedIn() && isValidId(leaveId) && (isAdmin() || (isVerifiedTeacher() && existing().applicantUid == request.auth.uid && existing().status == 'PENDING'));
     }
 
-    // 16. Immutable Security & Admin Audit Logs
+    // 17. Immutable Security & Admin Audit Logs (only Admin or verified school members can append)
     match /audit_logs/{logId} {
       allow get: if isSignedIn() && isValidId(logId) && isAdmin();
       allow list: if isSignedIn() && isBootstrappedAdmin();
       allow create: if isSignedIn() && isValidId(logId) &&
+        (isAdmin() || isVerifiedSchoolMember()) &&
         incoming().actorUid == request.auth.uid &&
         incoming().keys().hasAll(['action', 'performedBy', 'targetUser', 'details', 'actorUid', 'schoolId', 'createdAt']) &&
         incoming().keys().hasOnly(['action', 'performedBy', 'targetUser', 'details', 'actorUid', 'schoolId', 'createdAt']) &&

@@ -388,5 +388,101 @@ class SchoolRepositoryTest {
         SchoolRepository.updateLeaveStatus(ownLeaveId, "APPROVED", stu1.name)
         assertEquals("PENDING", SchoolRepository.leaveRequests.value.first().status)
     }
+
+    @Test
+    fun securityHardening_pbkdf2Hashing_loginIdValidation_lockout_andTerminalLeaveLock() {
+        // 1. PBKDF2-HMAC-SHA256 deterministic 64-hex output & domain separation
+        val h1 = SchoolRepository.hashPassword("STU001", "Pass@123")
+        val h2 = SchoolRepository.hashPassword("stu001", "Pass@123")
+        val hOtherId = SchoolRepository.hashPassword("STU002", "Pass@123")
+        val hOtherPass = SchoolRepository.hashPassword("STU001", "Pass@124")
+        assertEquals(64, h1.length)
+        assertTrue(h1.matches(Regex("^[a-f0-9]{64}$")))
+        assertEquals(h1, h2)
+        assertFalse(h1 == hOtherId)
+        assertFalse(h1 == hOtherPass)
+
+        val credKey = SchoolRepository.deriveCredentialKey("STU001", h1)
+        assertEquals(64, credKey.length)
+        assertTrue(credKey.matches(Regex("^[a-f0-9]{64}$")))
+        assertFalse(credKey == h1)
+
+        // 2. Default Admin password detection updates live
+        assertTrue(SchoolRepository.isUsingDefaultAdminPassword())
+        assertTrue(SchoolRepository.isDefaultAdminPasswordActive.value)
+        assertTrue(SchoolRepository.login("ADM001", "admin123") is LoginResult.Success)
+        assertTrue(SchoolRepository.changeAdminPassword("admin123", "StrongAdmin#2026").first)
+        assertFalse(SchoolRepository.isUsingDefaultAdminPassword())
+        assertFalse(SchoolRepository.isDefaultAdminPasswordActive.value)
+
+        // 3. Invalid Login IDs (path traversal / illegal chars) rejected
+        assertFalse(
+            SchoolRepository.createStudentAccount(
+                "Super Admin", "../ADM", "pass1234", "", "Bad", "Class 10", "A", "", "", "", ""
+            ).first
+        )
+        assertFalse(
+            SchoolRepository.createTeacherAccount(
+                "Super Admin", "TCH/001", "pass1234", "Bad Teacher", "", "Class 10-A", "Math"
+            ).first
+        )
+        assertTrue(SchoolRepository.login("STU/001", "pass1234") is LoginResult.Error)
+
+        // Create valid student & teacher
+        assertTrue(
+            SchoolRepository.createStudentAccount(
+                "Super Admin", "STU_SEC1", "secPass1", "IPS-SEC-1", "Kabir", "Class 10", "A", "", "", "", ""
+            ).first
+        )
+        assertTrue(
+            SchoolRepository.createTeacherAccount(
+                "Super Admin", "TCH_SEC1", "tchPass1", "Meera Mam", "", "Class 10-A", "English"
+            ).first
+        )
+        val stu = SchoolRepository.students.value.first { it.loginId == "STU_SEC1" }
+
+        // 4. Fee bounds validation rejects <= 0 or > 1,000,000
+        assertFalse(SchoolRepository.addFeeRecord("Super Admin", stu, "Tuition", -100.0, "30-11-2026"))
+        assertFalse(SchoolRepository.addFeeRecord("Super Admin", stu, "Tuition", 0.0, "30-11-2026"))
+        assertFalse(SchoolRepository.addFeeRecord("Super Admin", stu, "Tuition", 5_000_000.0, "30-11-2026"))
+        assertTrue(SchoolRepository.addFeeRecord("Super Admin", stu, "Tuition", 2000.0, "30-11-2026"))
+
+        // 5. Brute-force 5-attempt lockout blocks even valid password while locked
+        SchoolRepository.logout()
+        repeat(4) {
+            assertTrue(SchoolRepository.login("STU_SEC1", "wrongpass") is LoginResult.Error)
+        }
+        assertTrue(SchoolRepository.login("STU_SEC1", "wrongpass") is LoginResult.Locked)
+        assertTrue(SchoolRepository.login("STU_SEC1", "secPass1") is LoginResult.Locked)
+
+        // Admin password reset clears lockout
+        assertTrue(SchoolRepository.login("ADM001", "StrongAdmin#2026") is LoginResult.Success)
+        assertTrue(SchoolRepository.resetPassword("Super Admin", "STU_SEC1", "secPass2").first)
+        SchoolRepository.logout()
+        assertTrue(SchoolRepository.login("STU_SEC1", "secPass2") is LoginResult.Success)
+
+        // 6. Terminal leave status lock for Teacher
+        assertTrue(
+            SchoolRepository.submitLeaveRequest(
+                stu.studentId, stu.name, stu.className, stu.section, "01-12-2026", "02-12-2026", "Sick"
+            )
+        )
+        val leaveId = SchoolRepository.leaveRequests.value.first().leaveId
+        SchoolRepository.logout()
+        assertTrue(SchoolRepository.login("TCH_SEC1", "tchPass1") is LoginResult.Success)
+
+        // Invalid status string ignored
+        SchoolRepository.updateLeaveStatus(leaveId, "HACKED", "Meera Mam")
+        assertEquals("PENDING", SchoolRepository.leaveRequests.value.first { it.leaveId == leaveId }.status)
+
+        // Approve once -> locked for Teacher
+        SchoolRepository.updateLeaveStatus(leaveId, "APPROVED", "Meera Mam")
+        assertEquals("APPROVED", SchoolRepository.leaveRequests.value.first { it.leaveId == leaveId }.status)
+
+        // Second mutation by Teacher blocked by terminal lock
+        SchoolRepository.updateLeaveStatus(leaveId, "REJECTED", "Meera Mam")
+        assertEquals("APPROVED", SchoolRepository.leaveRequests.value.first { it.leaveId == leaveId }.status)
+    }
 }
+
 

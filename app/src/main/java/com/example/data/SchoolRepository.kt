@@ -2,20 +2,30 @@ package com.example.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 
 object SchoolRepository {
     private const val PREFS_NAME = "ideal_school_secure_store_v2"
     private const val KEY_USERS = "users"
     private const val KEY_PASSWORDS = "password_hashes"
+    private const val KEY_CRED_KEYS = "credential_keys"
+    private const val KEY_LOCKOUTS = "login_lockouts"
     private const val KEY_STUDENTS = "students"
     private const val KEY_TEACHERS = "teachers"
     private const val KEY_ATTENDANCE = "attendance"
@@ -30,11 +40,19 @@ object SchoolRepository {
 
     private const val ADMIN_LOGIN_ID = "ADM001"
     private const val ADMIN_DEFAULT_PASS = "admin123"
+    private const val PBKDF2_ITERATIONS = 10_000
+    private val LOGIN_ID_REGEX = Regex("^[A-Z0-9_\\-]{3,32}$")
 
     private var prefs: SharedPreferences? = null
     private var cloudSync: FirestoreSyncEngine? = null
     private var initialized = false
     private val fullStudentProfiles = mutableMapOf<String, Student>()
+    private val idSequence = AtomicLong(1L)
+    private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var syncErrorCollectorJob: Job? = null
+
+    private fun nextId(prefix: String): String =
+        "${prefix}_${System.currentTimeMillis()}_${idSequence.getAndIncrement()}"
 
     private val _currentUser = MutableStateFlow<User?>(null)
     val currentUser: StateFlow<User?> = _currentUser.asStateFlow()
@@ -111,39 +129,87 @@ object SchoolRepository {
     )
     val auditLogs: StateFlow<List<AuditLog>> = _auditLogs.asStateFlow()
 
-    // Stores SHA-256 salted password hashes keyed by uppercase Login ID
+    // Stores PBKDF2-HMAC-SHA256 password hashes keyed by uppercase Login ID
     private val passwordHashes = mutableMapOf(
         ADMIN_LOGIN_ID to hashPassword(ADMIN_LOGIN_ID, ADMIN_DEFAULT_PASS)
     )
 
+    // Stores 64-hex cryptographic credential keys keyed by uppercase Login ID
+    private val accountCredentialKeys = mutableMapOf(
+        ADMIN_LOGIN_ID to deriveCredentialKey(
+            ADMIN_LOGIN_ID,
+            hashPassword(ADMIN_LOGIN_ID, ADMIN_DEFAULT_PASS)
+        )
+    )
+
+    private val _isDefaultAdminPasswordActive = MutableStateFlow(true)
+    val isDefaultAdminPasswordActive: StateFlow<Boolean> = _isDefaultAdminPasswordActive.asStateFlow()
+
     private val failedAttempts = mutableMapOf<String, Int>()
     private val lockoutTime = mutableMapOf<String, Long>()
+
+    fun clearLastSyncError() {
+        _lastSyncError.value = null
+        cloudSync?.clearLastSyncError()
+    }
+
+    fun isUsingDefaultAdminPassword(): Boolean = computeIsUsingDefaultAdminPassword()
+
+    private fun computeIsUsingDefaultAdminPassword(): Boolean {
+        val stored = passwordHashes[ADMIN_LOGIN_ID] ?: return true
+        val defaultPbkdf2 = hashPassword(ADMIN_LOGIN_ID, ADMIN_DEFAULT_PASS)
+        val defaultLegacy = hashPasswordLegacySha256(ADMIN_LOGIN_ID, ADMIN_DEFAULT_PASS)
+        return constantTimeEquals(stored, defaultPbkdf2) || constantTimeEquals(stored, defaultLegacy)
+    }
+
+    private fun refreshDefaultAdminPasswordFlag() {
+        _isDefaultAdminPasswordActive.value = computeIsUsingDefaultAdminPassword()
+    }
 
     fun init(context: Context) {
         if (initialized) return
         prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         loadFromPrefs()
+        refreshDefaultAdminPasswordFlag()
         cloudSync = runCatching { FirestoreSyncEngine(context.applicationContext) }.getOrNull()
         initialized = true
     }
 
     fun attachFirestoreSession(uid: String, email: String?, displayName: String?) {
         val engine = cloudSync ?: return
+        val defaultAdminHash = passwordHashes[ADMIN_LOGIN_ID]
+            ?: hashPassword(ADMIN_LOGIN_ID, ADMIN_DEFAULT_PASS)
+        val defaultAdminCredKey = accountCredentialKeys[ADMIN_LOGIN_ID]
+            ?: deriveCredentialKey(ADMIN_LOGIN_ID, defaultAdminHash)
+
+        syncErrorCollectorJob?.cancel()
+        syncErrorCollectorJob = repoScope.launch {
+            engine.lastSyncError.collect { err ->
+                _lastSyncError.value = err
+            }
+        }
+
         engine.attachSession(
             uid = uid,
             email = email,
             displayName = displayName,
-            defaultAdminHash = passwordHashes[ADMIN_LOGIN_ID] ?: hashPassword(ADMIN_LOGIN_ID, ADMIN_DEFAULT_PASS),
-            onUsersSynced = { cloudUsers, cloudHashes ->
+            defaultAdminHash = defaultAdminHash,
+            defaultAdminCredentialKey = defaultAdminCredKey,
+            deriveCredentialKeyFn = ::deriveCredentialKey,
+            onUsersSynced = { cloudUsers, cloudHashes, cloudCredKeys ->
                 val merged = cloudUsers.toMutableList()
                 if (merged.none { it.loginId.equals(ADMIN_LOGIN_ID, ignoreCase = true) }) {
                     merged.add(0, defaultAdminUser)
                 }
                 _users.value = merged
                 cloudHashes.forEach { (k, v) -> passwordHashes[k] = v }
+                cloudCredKeys.forEach { (k, v) -> accountCredentialKeys[k] = v }
                 if (!passwordHashes.containsKey(ADMIN_LOGIN_ID)) {
-                    passwordHashes[ADMIN_LOGIN_ID] = hashPassword(ADMIN_LOGIN_ID, ADMIN_DEFAULT_PASS)
+                    val admHash = hashPassword(ADMIN_LOGIN_ID, ADMIN_DEFAULT_PASS)
+                    passwordHashes[ADMIN_LOGIN_ID] = admHash
+                    accountCredentialKeys[ADMIN_LOGIN_ID] = deriveCredentialKey(ADMIN_LOGIN_ID, admHash)
                 }
+                refreshDefaultAdminPasswordFlag()
                 persistState()
             },
             onStudentsSynced = { fullList ->
@@ -250,7 +316,32 @@ object SchoolRepository {
         }
     }
 
+    suspend fun retryActiveUserProfileSync() {
+        val activeUser = _currentUser.value ?: return
+        val engine = cloudSync ?: return
+        if (!engine.cloudConnected.value) return
+        if (activeUser.role == UserRole.STUDENT || activeUser.role == UserRole.PARENT) {
+            val linkedId = activeUser.linkedStudentId ?: return
+            val loaded = engine.fetchSingleStudentProfile(linkedId)
+            if (loaded != null) {
+                fullStudentProfiles.clear()
+                fullStudentProfiles[loaded.studentId] = loaded
+                _students.value = listOf(loaded)
+                persistState()
+                val cKey = normalizeClassKey(loaded.className, loaded.section)
+                engine.observeSingleStudentProfile(linkedId) { updatedStu ->
+                    fullStudentProfiles[updatedStu.studentId] = updatedStu
+                    _students.value = listOf(updatedStu)
+                    persistState()
+                }
+                engine.scopeListenersForRole(activeUser.role, linkedId, cKey)
+            }
+        }
+    }
+
     fun detachFirestoreSession(clearSchoolUser: Boolean = false) {
+        syncErrorCollectorJob?.cancel()
+        syncErrorCollectorJob = null
         cloudSync?.detachListeners()
         _cloudConnected.value = false
         fullStudentProfiles.clear()
@@ -268,6 +359,8 @@ object SchoolRepository {
 
     internal fun reloadFromPrefsForTesting(context: Context? = null) {
         prefs = context?.applicationContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        syncErrorCollectorJob?.cancel()
+        syncErrorCollectorJob = null
         cloudSync = null
         fullStudentProfiles.clear()
         _cloudConnected.value = false
@@ -284,17 +377,60 @@ object SchoolRepository {
         _leaveRequests.value = emptyList()
         _teacherLeaveRequests.value = emptyList()
         passwordHashes.clear()
-        passwordHashes[ADMIN_LOGIN_ID] = hashPassword(ADMIN_LOGIN_ID, ADMIN_DEFAULT_PASS)
+        accountCredentialKeys.clear()
+        val admHash = hashPassword(ADMIN_LOGIN_ID, ADMIN_DEFAULT_PASS)
+        passwordHashes[ADMIN_LOGIN_ID] = admHash
+        accountCredentialKeys[ADMIN_LOGIN_ID] = deriveCredentialKey(ADMIN_LOGIN_ID, admHash)
         failedAttempts.clear()
         lockoutTime.clear()
         initialized = context != null
         if (context != null) {
             loadFromPrefs()
         }
+        refreshDefaultAdminPasswordFlag()
     }
 
-    private fun hashPassword(loginId: String, rawPassword: String): String {
+    /**
+     * Pure-Kotlin RFC 2898 PBKDF2-HMAC-SHA256 (10,000 iterations, 32-byte key -> 64 hex chars).
+     * Uses javax.crypto.Mac("HmacSHA256") for full Android API 24+ compatibility.
+     */
+    internal fun hashPassword(loginId: String, rawPassword: String): String {
+        val cleanId = loginId.trim().replace(" ", "").uppercase()
+        val rawBytes = rawPassword.trim().toByteArray(Charsets.UTF_8)
+        val keyBytes = if (rawBytes.isEmpty()) ByteArray(1) else rawBytes
+        val saltBytes = "IPS_PATNA_18_PBKDF2_V2::$cleanId".toByteArray(Charsets.UTF_8)
+
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(keyBytes, "HmacSHA256"))
+
+        val saltAndBlock = ByteArray(saltBytes.size + 4)
+        System.arraycopy(saltBytes, 0, saltAndBlock, 0, saltBytes.size)
+        saltAndBlock[saltBytes.size + 3] = 1
+
+        var u = mac.doFinal(saltAndBlock)
+        val derived = u.copyOf()
+        for (i in 1 until PBKDF2_ITERATIONS) {
+            u = mac.doFinal(u)
+            for (j in derived.indices) {
+                derived[j] = (derived[j].toInt() xor u[j].toInt()).toByte()
+            }
+        }
+        return derived.joinToString("") { "%02x".format(it) }
+    }
+
+    private fun hashPasswordLegacySha256(loginId: String, rawPassword: String): String {
         val input = "IPS_PATNA_18::${loginId.trim().uppercase()}::${rawPassword.trim()}"
+        val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
+    private fun constantTimeEquals(a: String, b: String): Boolean {
+        return MessageDigest.isEqual(a.toByteArray(Charsets.UTF_8), b.toByteArray(Charsets.UTF_8))
+    }
+
+    internal fun deriveCredentialKey(loginId: String, passwordHash: String): String {
+        val cleanId = loginId.trim().replace(" ", "").uppercase()
+        val input = "IPS_CRED_KEY_V2::$cleanId::$passwordHash"
         val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
         return digest.joinToString("") { "%02x".format(it) }
     }
@@ -396,47 +532,82 @@ object SchoolRepository {
 
     fun suggestPassword(): String = "IPS@${(1000..9999).random()}"
 
+    private fun checkLockout(upperId: String): LoginResult.Locked? {
+        val now = System.currentTimeMillis()
+        val lockExpiry = lockoutTime[upperId] ?: 0L
+        if (now < lockExpiry) {
+            val remainingMins = ((lockExpiry - now) / 60000L) + 1L
+            return LoginResult.Locked("Account locked due to multiple failed attempts. Try again in $remainingMins minutes.")
+        }
+        if (lockExpiry > 0L) {
+            lockoutTime.remove(upperId)
+            failedAttempts.remove(upperId)
+            persistState()
+        }
+        return null
+    }
+
+    private fun recordFailedLogin(upperId: String): LoginResult {
+        val attempts = (failedAttempts[upperId] ?: 0) + 1
+        failedAttempts[upperId] = attempts
+        if (attempts >= 5) {
+            lockoutTime[upperId] = System.currentTimeMillis() + (15 * 60 * 1000L)
+            persistState()
+            addAuditLog("ACCOUNT_LOCKED", "Security System", upperId, "Locked out after 5 failed login attempts.")
+            return LoginResult.Locked("Too many failed attempts. Account locked for 15 minutes.")
+        }
+        persistState()
+        val remaining = 5 - attempts
+        return LoginResult.Error("Invalid Login ID or Password. $remaining attempts remaining.")
+    }
+
+    private fun accountStatusError(status: AccountStatus): LoginResult.Error? {
+        return when (status) {
+            AccountStatus.ACTIVE -> null
+            AccountStatus.INACTIVE -> LoginResult.Error("Account is inactive. Contact School Admin.")
+            AccountStatus.BLOCKED -> LoginResult.Error("Account is blocked. Contact School Admin.")
+            AccountStatus.SUSPENDED -> LoginResult.Error("Account is suspended. Contact School Admin.")
+            AccountStatus.PERMANENTLY_DISABLED -> LoginResult.Error("Account is permanently disabled.")
+        }
+    }
+
     fun login(loginId: String, pass: String): LoginResult {
         val upperId = loginId.trim().replace(" ", "").uppercase()
         val cleanPass = pass.trim()
         if (upperId.isBlank() || cleanPass.isBlank()) {
             return LoginResult.Error("Please enter both Login ID and Password.")
         }
-
-        val lockExpiry = lockoutTime[upperId] ?: 0L
-        if (System.currentTimeMillis() < lockExpiry) {
-            val remainingMins = ((lockExpiry - System.currentTimeMillis()) / 60000) + 1
-            return LoginResult.Locked("Account locked due to multiple failed attempts. Try again in $remainingMins minutes.")
+        if (!LOGIN_ID_REGEX.matches(upperId)) {
+            return LoginResult.Error("Invalid Login ID format. Use only letters, numbers, '-' or '_' (3-32 characters).")
         }
 
-        val user = _users.value.find { it.loginId.trim().replace(" ", "").equals(upperId, ignoreCase = true) }
-            ?: return LoginResult.Error("Invalid Login ID or Password. Only Admin-created accounts can log in.")
+        checkLockout(upperId)?.let { return it }
 
-        if (user.status == AccountStatus.INACTIVE) return LoginResult.Error("Account is inactive. Contact School Admin.")
-        if (user.status == AccountStatus.BLOCKED) return LoginResult.Error("Account is blocked. Contact School Admin.")
-        if (user.status == AccountStatus.SUSPENDED) return LoginResult.Error("Account is suspended. Contact School Admin.")
-        if (user.status == AccountStatus.PERMANENTLY_DISABLED) return LoginResult.Error("Account is permanently disabled.")
+        val user = _users.value.find { it.loginId.trim().replace(" ", "").equals(upperId, ignoreCase = true) }
+            ?: return recordFailedLogin(upperId)
+
+        accountStatusError(user.status)?.let { return it }
 
         val canonicalId = user.loginId.trim().replace(" ", "").uppercase()
         val storedHash = passwordHashes[canonicalId]
             ?: passwordHashes[user.loginId.trim().uppercase()]
             ?: passwordHashes.entries.find { it.key.trim().replace(" ", "").equals(canonicalId, ignoreCase = true) }?.value
-        val providedHash = hashPassword(canonicalId, cleanPass)
-        val legacyHash = hashPassword(user.loginId, cleanPass)
-        if (storedHash == null || (storedHash != providedHash && storedHash != legacyHash)) {
-            val attempts = (failedAttempts[upperId] ?: 0) + 1
-            failedAttempts[upperId] = attempts
-            if (attempts >= 5) {
-                lockoutTime[upperId] = System.currentTimeMillis() + (15 * 60 * 1000L)
-                addAuditLog("ACCOUNT_LOCKED", "Security System", upperId, "Locked out after 5 failed login attempts.")
-                return LoginResult.Locked("Too many failed attempts. Account locked for 15 minutes.")
-            }
-            val remaining = 5 - attempts
-            return LoginResult.Error("Invalid Login ID or Password. $remaining attempts remaining.")
+        val pbkdf2Hash = hashPassword(canonicalId, cleanPass)
+        val legacyCanonical = hashPasswordLegacySha256(canonicalId, cleanPass)
+        val legacyRaw = hashPasswordLegacySha256(user.loginId, cleanPass)
+
+        val valid = storedHash != null && (
+            constantTimeEquals(storedHash, pbkdf2Hash) ||
+                constantTimeEquals(storedHash, legacyCanonical) ||
+                constantTimeEquals(storedHash, legacyRaw)
+            )
+        if (!valid) {
+            return recordFailedLogin(upperId)
         }
 
         failedAttempts.remove(upperId)
         lockoutTime.remove(upperId)
+        persistState()
         _currentUser.value = user
         addAuditLog("USER_LOGIN", user.name, canonicalId, "Successful login as ${user.role}")
         return LoginResult.Success(user)
@@ -448,97 +619,155 @@ object SchoolRepository {
         if (upperId.isBlank() || cleanPass.isBlank()) {
             return LoginResult.Error("Please enter both Login ID and Password.")
         }
+        if (!LOGIN_ID_REGEX.matches(upperId)) {
+            return LoginResult.Error("Invalid Login ID format. Use only letters, numbers, '-' or '_' (3-32 characters).")
+        }
+
+        checkLockout(upperId)?.let { return it }
 
         val engine = cloudSync
         val isCloudReady = engine != null && engine.cloudConnected.value
         if (isCloudReady && engine != null) {
-            val cloudResult = engine.fetchSchoolAccount(upperId)
-            val cloudAccount = cloudResult.getOrNull()
-            if (cloudAccount != null) {
-                val canonicalId = cloudAccount.loginId.trim().replace(" ", "").uppercase()
+            // Two-factor Admin protection: ADM001 can ONLY log in from the authorized Admin Google account
+            if (upperId == ADMIN_LOGIN_ID && !engine.isAuthorizedAdmin()) {
+                return LoginResult.Error("Admin login is only permitted from the authorized School Admin Google account.")
+            }
+
+            val pbkdf2Hash = hashPassword(upperId, cleanPass)
+            val pbkdf2CredKey = deriveCredentialKey(upperId, pbkdf2Hash)
+            val legacyHash = hashPasswordLegacySha256(upperId, cleanPass)
+            val legacyCredKey = deriveCredentialKey(upperId, legacyHash)
+
+            val pbkdf2Fetch = engine.fetchSchoolCredential(pbkdf2CredKey)
+            if (pbkdf2Fetch.isFailure) {
+                return LoginResult.Error("Could not reach school server. Please check internet connection and try again.")
+            }
+
+            var matchedCred = pbkdf2Fetch.getOrNull()
+            var matchedHash = pbkdf2Hash
+
+            if (matchedCred == null) {
+                val legacyFetch = engine.fetchSchoolCredential(legacyCredKey)
+                if (legacyFetch.isFailure) {
+                    return LoginResult.Error("Could not reach school server. Please check internet connection and try again.")
+                }
+                matchedCred = legacyFetch.getOrNull()
+                if (matchedCred != null) {
+                    matchedHash = legacyHash
+                }
+            }
+
+            if (matchedCred != null && matchedCred.loginId.trim().replace(" ", "").equals(upperId, ignoreCase = true)) {
+                if (matchedCred.role == UserRole.SUPER_ADMIN && !engine.isAuthorizedAdmin()) {
+                    return LoginResult.Error("Admin login is only permitted from the authorized School Admin Google account.")
+                }
+                accountStatusError(matchedCred.status)?.let { return it }
+
+                val canonicalId = matchedCred.loginId.trim().replace(" ", "").uppercase()
                 val syncedUser = User(
                     uid = "u_$canonicalId",
                     loginId = canonicalId,
-                    name = cloudAccount.name,
-                    role = cloudAccount.role,
-                    status = cloudAccount.status,
-                    linkedStudentId = cloudAccount.linkedEntityId
+                    name = matchedCred.name.ifBlank { canonicalId },
+                    role = matchedCred.role,
+                    status = matchedCred.status,
+                    linkedStudentId = matchedCred.linkedEntityId
                 )
+
+                val memberRes = engine.upsertSchoolMember(
+                    loginId = canonicalId,
+                    role = matchedCred.role,
+                    credentialKey = matchedCred.credentialKey,
+                    linkedEntityId = matchedCred.linkedEntityId,
+                    classKey = matchedCred.classKey
+                )
+                if (memberRes.isFailure) {
+                    return LoginResult.Error("Server session verification failed. Please check internet or contact School Admin.")
+                }
+
+                // Clear any previous user's cached academic data on shared devices for Student/Parent
+                if (syncedUser.role == UserRole.STUDENT || syncedUser.role == UserRole.PARENT) {
+                    clearRoleScopedDataInMemory()
+                }
+
                 val updatedUsers = _users.value.filterNot {
                     it.loginId.trim().replace(" ", "").equals(canonicalId, ignoreCase = true)
                 } + syncedUser
                 _users.value = updatedUsers
-                if (cloudAccount.passwordHash.length == 64) {
-                    passwordHashes[canonicalId] = cloudAccount.passwordHash
-                }
+                passwordHashes[canonicalId] = matchedHash
+                accountCredentialKeys[canonicalId] = matchedCred.credentialKey
+                failedAttempts.remove(upperId)
+                lockoutTime.remove(upperId)
+                refreshDefaultAdminPasswordFlag()
+                _currentUser.value = syncedUser
                 persistState()
-            }
-        }
 
-        val result = login(upperId, cleanPass)
-        if (result is LoginResult.Success && isCloudReady && engine != null) {
-            val user = result.user
-            val teacherObj = if (user.role == UserRole.TEACHER) {
-                _teachers.value.find { it.loginId.equals(user.loginId, ignoreCase = true) }
-            } else null
-            val studentObj = if (user.role == UserRole.STUDENT || user.role == UserRole.PARENT) {
-                _students.value.find {
-                    it.studentId == user.linkedStudentId || it.loginId.equals(user.loginId, ignoreCase = true)
-                }
-            } else null
+                var resolvedClassKey = matchedCred.classKey
+                val linkedEntityId = matchedCred.linkedEntityId
 
-            val linkedEntityId = when (user.role) {
-                UserRole.STUDENT, UserRole.PARENT -> user.linkedStudentId ?: studentObj?.studentId
-                UserRole.TEACHER -> teacherObj?.teacherId ?: user.linkedStudentId
-                UserRole.SUPER_ADMIN -> null
-            }
-            var resolvedClassKey = when (user.role) {
-                UserRole.STUDENT, UserRole.PARENT -> studentObj?.let { normalizeClassKey(it.className, it.section) }
-                UserRole.TEACHER -> teacherObj?.classTeacherOf?.let { normalizeCombinedClass(it) }
-                UserRole.SUPER_ADMIN -> null
-            }
-
-            // Link Firebase UID to verified Admin-created role in /school_members/{uid}
-            engine.upsertSchoolMember(
-                loginId = user.loginId,
-                role = user.role,
-                linkedEntityId = linkedEntityId,
-                classKey = resolvedClassKey
-            )
-
-            // Pre-load private student profile for Student/Parent so dashboard opens immediately with full PII
-            if ((user.role == UserRole.STUDENT || user.role == UserRole.PARENT) && !linkedEntityId.isNullOrBlank()) {
-                val loadedStu = engine.fetchSingleStudentProfile(linkedEntityId)
-                if (loadedStu != null) {
-                    fullStudentProfiles[loadedStu.studentId] = loadedStu
-                    _students.value = _students.value.filterNot { it.studentId == loadedStu.studentId } + loadedStu
-                    persistState()
-                    val loadedClassKey = normalizeClassKey(loadedStu.className, loadedStu.section)
-                    if (resolvedClassKey != loadedClassKey) {
-                        resolvedClassKey = loadedClassKey
-                        engine.upsertSchoolMember(
-                            loginId = user.loginId,
-                            role = user.role,
-                            linkedEntityId = linkedEntityId,
-                            classKey = resolvedClassKey
-                        )
+                if ((syncedUser.role == UserRole.STUDENT || syncedUser.role == UserRole.PARENT) && !linkedEntityId.isNullOrBlank()) {
+                    val loadedStu = engine.fetchSingleStudentProfile(linkedEntityId)
+                    if (loadedStu != null) {
+                        fullStudentProfiles.clear()
+                        fullStudentProfiles[loadedStu.studentId] = loadedStu
+                        _students.value = listOf(loadedStu)
+                        persistState()
+                        val loadedClassKey = normalizeClassKey(loadedStu.className, loadedStu.section)
+                        if (resolvedClassKey.isNullOrBlank()) {
+                            resolvedClassKey = loadedClassKey
+                        }
+                    }
+                    engine.observeSingleStudentProfile(linkedEntityId) { updatedStu ->
+                        fullStudentProfiles[updatedStu.studentId] = updatedStu
+                        _students.value = listOf(updatedStu)
+                        persistState()
                     }
                 }
-                engine.observeSingleStudentProfile(linkedEntityId) { updatedStu ->
-                    fullStudentProfiles[updatedStu.studentId] = updatedStu
-                    _students.value = _students.value.filterNot { it.studentId == updatedStu.studentId } + updatedStu
-                    persistState()
-                }
+
+                engine.scopeListenersForRole(
+                    role = syncedUser.role,
+                    linkedStudentId = linkedEntityId,
+                    classKey = resolvedClassKey
+                )
+                addAuditLog("USER_LOGIN", syncedUser.name, canonicalId, "Successful verified login as ${syncedUser.role}")
+                return LoginResult.Success(syncedUser)
             }
 
-            // Scope Firestore listeners strictly to this role (students only download own data!)
-            engine.scopeListenersForRole(
-                role = user.role,
-                linkedStudentId = linkedEntityId,
-                classKey = resolvedClassKey
-            )
+            // First-time Admin bootstrap fallback: only if this IS the verified Admin Google account
+            if (upperId == ADMIN_LOGIN_ID && engine.isAuthorizedAdmin()) {
+                val localAdminResult = login(upperId, cleanPass)
+                if (localAdminResult is LoginResult.Success) {
+                    val admHash = passwordHashes[ADMIN_LOGIN_ID] ?: pbkdf2Hash
+                    val admCredKey = accountCredentialKeys[ADMIN_LOGIN_ID] ?: deriveCredentialKey(ADMIN_LOGIN_ID, admHash)
+                    engine.upsertSchoolMember(
+                        loginId = ADMIN_LOGIN_ID,
+                        role = UserRole.SUPER_ADMIN,
+                        credentialKey = admCredKey,
+                        linkedEntityId = null,
+                        classKey = null
+                    )
+                    engine.scopeListenersForRole(UserRole.SUPER_ADMIN, null, null)
+                }
+                return localAdminResult
+            }
+
+            // Cloud is connected and credential was NOT found or was revoked — never trust stale local cache
+            return recordFailedLogin(upperId)
         }
-        return result
+
+        // Offline / local unit-test mode
+        return login(upperId, cleanPass)
+    }
+
+    private fun clearRoleScopedDataInMemory() {
+        fullStudentProfiles.clear()
+        _students.value = emptyList()
+        _attendance.value = emptyList()
+        _fees.value = emptyList()
+        _homework.value = emptyList()
+        _exams.value = emptyList()
+        _diaryEntries.value = emptyList()
+        _leaveRequests.value = emptyList()
+        _teacherLeaveRequests.value = emptyList()
     }
 
     fun logout() {
@@ -547,6 +776,12 @@ object SchoolRepository {
             addAuditLog("USER_LOGOUT", u.name, u.loginId, "User logged out.")
         }
         _currentUser.value = null
+        if (cloudSync != null && _cloudConnected.value) {
+            cloudSync?.clearScopedListeners()
+            cloudSync?.clearSchoolMemberSession()
+            clearRoleScopedDataInMemory()
+            persistState()
+        }
     }
 
     fun createStudentAccount(
@@ -578,8 +813,8 @@ object SchoolRepository {
             candidate
         }
 
-        if (cleanLoginId.length < 3) {
-            return Pair(false, "Login ID must be at least 3 characters.")
+        if (!LOGIN_ID_REGEX.matches(cleanLoginId)) {
+            return Pair(false, "Login ID must be 3-32 characters using only letters, numbers, '-' or '_'.")
         }
         if (cleanPassword.length < 4) {
             return Pair(false, "Password must be at least 4 characters.")
@@ -594,7 +829,7 @@ object SchoolRepository {
             return Pair(false, "Admission Number '$cleanAdmNo' already exists.")
         }
 
-        val studentId = "s_${System.currentTimeMillis()}"
+        val studentId = nextId("s")
         val cleanClass = className.trim().ifBlank { "Class 10" }
         val cleanSection = section.trim().uppercase().ifBlank { "A" }
 
@@ -629,17 +864,20 @@ object SchoolRepository {
         )
 
         val pwdHash = hashPassword(cleanLoginId, cleanPassword)
+        val credKey = deriveCredentialKey(cleanLoginId, pwdHash)
         fullStudentProfiles[newStudent.studentId] = newStudent
         _students.value = _students.value + newStudent
         _users.value = _users.value + newUser
         passwordHashes[cleanLoginId] = pwdHash
+        accountCredentialKeys[cleanLoginId] = credKey
         failedAttempts.remove(cleanLoginId)
         lockoutTime.remove(cleanLoginId)
         persistState()
         cloudSync?.writeStudentAndAccount(
             student = newStudent,
             classKey = normalizeClassKey(cleanClass, cleanSection),
-            passwordHash = pwdHash
+            passwordHash = pwdHash,
+            credentialKey = credKey
         )
 
         addAuditLog("CREATE_STUDENT", adminName, cleanLoginId, "Created student $cleanName ($cleanClass-$cleanSection, Adm: $cleanAdmNo)")
@@ -662,8 +900,8 @@ object SchoolRepository {
         val cleanPassword = customPassword.trim()
         val cleanName = name.trim()
 
-        if (cleanLoginId.length < 3) {
-            return Pair(false, "Teacher Login ID must be at least 3 characters.")
+        if (!LOGIN_ID_REGEX.matches(cleanLoginId)) {
+            return Pair(false, "Teacher Login ID must be 3-32 characters using only letters, numbers, '-' or '_'.")
         }
         if (cleanPassword.length < 4) {
             return Pair(false, "Password must be at least 4 characters.")
@@ -675,7 +913,7 @@ object SchoolRepository {
             return Pair(false, "Login ID '$cleanLoginId' already exists. Please choose a unique Login ID.")
         }
 
-        val teacherId = "t_${System.currentTimeMillis()}"
+        val teacherId = nextId("t")
         val cleanClass = classTeacherOf.trim()
         val subjectList = subjects.split(",").map { it.trim() }.filter { it.isNotEmpty() }.ifEmpty { listOf("General") }
 
@@ -711,15 +949,20 @@ object SchoolRepository {
         } + newTeacher
 
         val pwdHash = hashPassword(cleanLoginId, cleanPassword)
+        val credKey = deriveCredentialKey(cleanLoginId, pwdHash)
+        val resolvedClassKey = cleanClass.takeIf { it.isNotEmpty() }?.let { normalizeCombinedClass(it) }
         _teachers.value = updatedTeachers
         _users.value = _users.value + newUser
         passwordHashes[cleanLoginId] = pwdHash
+        accountCredentialKeys[cleanLoginId] = credKey
         failedAttempts.remove(cleanLoginId)
         lockoutTime.remove(cleanLoginId)
         persistState()
         cloudSync?.writeTeacherAndAccount(
             teacher = newTeacher,
+            classKey = resolvedClassKey,
             passwordHash = pwdHash,
+            credentialKey = credKey,
             clearedTeacherIds = clearedIds
         )
 
@@ -741,8 +984,8 @@ object SchoolRepository {
         val cleanPassword = customPassword.trim()
         val cleanName = parentName.trim()
 
-        if (cleanLoginId.length < 3) {
-            return Pair(false, "Parent Login ID must be at least 3 characters.")
+        if (!LOGIN_ID_REGEX.matches(cleanLoginId)) {
+            return Pair(false, "Parent Login ID must be 3-32 characters using only letters, numbers, '-' or '_'.")
         }
         if (cleanPassword.length < 4) {
             return Pair(false, "Password must be at least 4 characters.")
@@ -754,8 +997,11 @@ object SchoolRepository {
             return Pair(false, "Login ID '$cleanLoginId' already exists.")
         }
 
+        val linkedStudent = _students.value.find { it.studentId == studentId }
+        val resolvedClassKey = linkedStudent?.let { normalizeClassKey(it.className, it.section) }
+
         val newUser = User(
-            uid = "u_par_${System.currentTimeMillis()}",
+            uid = nextId("u_par"),
             loginId = cleanLoginId,
             name = cleanName,
             role = UserRole.PARENT,
@@ -764,8 +1010,10 @@ object SchoolRepository {
         )
 
         val pwdHash = hashPassword(cleanLoginId, cleanPassword)
+        val credKey = deriveCredentialKey(cleanLoginId, pwdHash)
         _users.value = _users.value + newUser
         passwordHashes[cleanLoginId] = pwdHash
+        accountCredentialKeys[cleanLoginId] = credKey
         failedAttempts.remove(cleanLoginId)
         lockoutTime.remove(cleanLoginId)
         persistState()
@@ -773,7 +1021,9 @@ object SchoolRepository {
             loginId = cleanLoginId,
             parentName = cleanName,
             linkedStudentId = studentId,
-            passwordHash = pwdHash
+            classKey = resolvedClassKey,
+            passwordHash = pwdHash,
+            credentialKey = credKey
         )
 
         addAuditLog("CREATE_PARENT", adminName, cleanLoginId, "Created parent account for $cleanName linked to student $studentId")
@@ -787,9 +1037,11 @@ object SchoolRepository {
         val targetNorm = normalizeCombinedClass(cleanClass)
         val clearedIds = mutableListOf<String>()
         var updatedAssignedClasses = listOf(cleanClass)
+        var targetTeacherLoginId: String? = null
         _teachers.value = _teachers.value.map { teacher ->
             when {
                 teacher.teacherId == teacherId -> {
+                    targetTeacherLoginId = teacher.loginId.trim().replace(" ", "").uppercase()
                     updatedAssignedClasses = (teacher.assignedClasses + cleanClass).distinct()
                     teacher.copy(classTeacherOf = cleanClass, assignedClasses = updatedAssignedClasses)
                 }
@@ -800,8 +1052,19 @@ object SchoolRepository {
                 else -> teacher
             }
         }
+        val targetCredKey = targetTeacherLoginId?.let { lid ->
+            accountCredentialKeys[lid] ?: passwordHashes[lid]?.let { deriveCredentialKey(lid, it) }
+        }
         persistState()
-        cloudSync?.updateTeacherClassAssignment(teacherId, cleanClass, updatedAssignedClasses, clearedIds)
+        cloudSync?.updateTeacherClassAssignment(
+            teacherId = teacherId,
+            teacherLoginId = targetTeacherLoginId,
+            credentialKey = targetCredKey,
+            classSection = cleanClass,
+            classKey = targetNorm,
+            assignedClasses = updatedAssignedClasses,
+            clearedTeacherIds = clearedIds
+        )
         val tName = _teachers.value.find { it.teacherId == teacherId }?.name ?: teacherId
         addAuditLog("ASSIGN_CLASS_TEACHER", adminName, tName, "Assigned as Class Teacher of $cleanClass")
     }
@@ -811,6 +1074,7 @@ object SchoolRepository {
         val cleanId = loginId.trim().replace(" ", "").uppercase()
         val matchedStuId = _students.value.find { it.loginId.equals(cleanId, ignoreCase = true) }?.studentId
         val matchedTchId = _teachers.value.find { it.loginId.equals(cleanId, ignoreCase = true) }?.teacherId
+        val credKey = accountCredentialKeys[cleanId] ?: passwordHashes[cleanId]?.let { deriveCredentialKey(cleanId, it) }
         _users.value = _users.value.map { user ->
             if (user.loginId.equals(cleanId, ignoreCase = true)) user.copy(status = newStatus) else user
         }
@@ -821,8 +1085,28 @@ object SchoolRepository {
             if (teacher.loginId.equals(cleanId, ignoreCase = true)) teacher.copy(status = newStatus) else teacher
         }
         persistState()
-        cloudSync?.updateAccountStatus(cleanId, newStatus, matchedStuId, matchedTchId)
+        cloudSync?.updateAccountStatus(cleanId, newStatus, credKey, matchedStuId, matchedTchId)
         addAuditLog("UPDATE_STATUS", adminName, cleanId, "Changed account status to $newStatus")
+    }
+
+    private fun resolveAccountMetadata(cleanId: String): Triple<User?, String?, String?> {
+        val user = _users.value.find { it.loginId.trim().replace(" ", "").equals(cleanId, ignoreCase = true) }
+        val stu = _students.value.find {
+            it.loginId.equals(cleanId, ignoreCase = true) ||
+                (user?.linkedStudentId != null && it.studentId == user.linkedStudentId)
+        }
+        val tch = _teachers.value.find { it.loginId.equals(cleanId, ignoreCase = true) }
+        val linkedId = when (user?.role) {
+            UserRole.STUDENT, UserRole.PARENT -> user.linkedStudentId ?: stu?.studentId
+            UserRole.TEACHER -> tch?.teacherId ?: user.linkedStudentId
+            else -> null
+        }
+        val classKey = when (user?.role) {
+            UserRole.STUDENT, UserRole.PARENT -> stu?.let { normalizeClassKey(it.className, it.section) }
+            UserRole.TEACHER -> tch?.classTeacherOf?.let { normalizeCombinedClass(it) }
+            else -> null
+        }
+        return Triple(user, linkedId, classKey)
     }
 
     fun resetPassword(adminName: String, loginId: String, customNewPassword: String): Pair<Boolean, String> {
@@ -834,12 +1118,28 @@ object SchoolRepository {
         if (cleanPass.length < 4) {
             return Pair(false, "New password must be at least 4 characters.")
         }
+        val oldCredKey = accountCredentialKeys[cleanId] ?: passwordHashes[cleanId]?.let { deriveCredentialKey(cleanId, it) }
         val newHash = hashPassword(cleanId, cleanPass)
+        val newCredKey = deriveCredentialKey(cleanId, newHash)
+        val (user, linkedId, classKey) = resolveAccountMetadata(cleanId)
+
         passwordHashes[cleanId] = newHash
+        accountCredentialKeys[cleanId] = newCredKey
         failedAttempts.remove(cleanId)
         lockoutTime.remove(cleanId)
+        refreshDefaultAdminPasswordFlag()
         persistState()
-        cloudSync?.updateAccountPasswordHash(cleanId, newHash)
+        cloudSync?.updateAccountPasswordHash(
+            loginId = cleanId,
+            newHash = newHash,
+            newCredentialKey = newCredKey,
+            oldCredentialKey = oldCredKey,
+            accountName = user?.name ?: cleanId,
+            role = user?.role ?: UserRole.STUDENT,
+            status = user?.status ?: AccountStatus.ACTIVE,
+            linkedEntityId = linkedId,
+            classKey = classKey
+        )
         addAuditLog("RESET_PASSWORD", adminName, cleanId, "Admin updated password for $cleanId")
         return Pair(true, "Password updated!\nLogin ID: $cleanId\nNew Password: $cleanPass")
     }
@@ -855,7 +1155,13 @@ object SchoolRepository {
             return Pair(false, "Please enter your current password.")
         }
         val storedHash = passwordHashes[ADMIN_LOGIN_ID]
-        if (storedHash == null || storedHash != hashPassword(ADMIN_LOGIN_ID, cleanCurrent)) {
+        val currentPbkdf2 = hashPassword(ADMIN_LOGIN_ID, cleanCurrent)
+        val currentLegacy = hashPasswordLegacySha256(ADMIN_LOGIN_ID, cleanCurrent)
+        val currentMatches = storedHash != null && (
+            constantTimeEquals(storedHash, currentPbkdf2) ||
+                constantTimeEquals(storedHash, currentLegacy)
+            )
+        if (!currentMatches) {
             return Pair(false, "Current Admin password is incorrect.")
         }
         if (cleanNew.length < 4) {
@@ -864,12 +1170,27 @@ object SchoolRepository {
         if (cleanNew == cleanCurrent) {
             return Pair(false, "New password must be different from current password.")
         }
+        val oldCredKey = accountCredentialKeys[ADMIN_LOGIN_ID]
+            ?: storedHash?.let { deriveCredentialKey(ADMIN_LOGIN_ID, it) }
         val newHash = hashPassword(ADMIN_LOGIN_ID, cleanNew)
+        val newCredKey = deriveCredentialKey(ADMIN_LOGIN_ID, newHash)
         passwordHashes[ADMIN_LOGIN_ID] = newHash
+        accountCredentialKeys[ADMIN_LOGIN_ID] = newCredKey
         failedAttempts.remove(ADMIN_LOGIN_ID)
         lockoutTime.remove(ADMIN_LOGIN_ID)
+        refreshDefaultAdminPasswordFlag()
         persistState()
-        cloudSync?.updateAccountPasswordHash(ADMIN_LOGIN_ID, newHash)
+        cloudSync?.updateAccountPasswordHash(
+            loginId = ADMIN_LOGIN_ID,
+            newHash = newHash,
+            newCredentialKey = newCredKey,
+            oldCredentialKey = oldCredKey,
+            accountName = activeUser.name,
+            role = UserRole.SUPER_ADMIN,
+            status = AccountStatus.ACTIVE,
+            linkedEntityId = null,
+            classKey = null
+        )
         addAuditLog("CHANGE_ADMIN_PASSWORD", activeUser.name, ADMIN_LOGIN_ID, "Super Admin changed their own password.")
         return Pair(true, "Admin password updated!\nLogin ID: $ADMIN_LOGIN_ID\nNew Password: $cleanNew")
     }
@@ -880,6 +1201,8 @@ object SchoolRepository {
         if (cleanId == ADMIN_LOGIN_ID) return Pair(false, "Cannot delete Super Admin account.")
         val matchedStuId = _students.value.find { it.loginId.equals(cleanId, ignoreCase = true) }?.studentId
         val matchedTchId = _teachers.value.find { it.loginId.equals(cleanId, ignoreCase = true) }?.teacherId
+        val credKey = accountCredentialKeys.remove(cleanId)
+            ?: passwordHashes[cleanId]?.let { deriveCredentialKey(cleanId, it) }
         _users.value = _users.value.filterNot { it.loginId.equals(cleanId, ignoreCase = true) }
         _students.value = _students.value.filterNot { it.loginId.equals(cleanId, ignoreCase = true) }
         _teachers.value = _teachers.value.filterNot { it.loginId.equals(cleanId, ignoreCase = true) }
@@ -888,7 +1211,7 @@ object SchoolRepository {
         failedAttempts.remove(cleanId)
         lockoutTime.remove(cleanId)
         persistState()
-        cloudSync?.deleteAccountDocs(cleanId, matchedStuId, matchedTchId)
+        cloudSync?.deleteAccountDocs(cleanId, credKey, matchedStuId, matchedTchId)
         addAuditLog("DELETE_ACCOUNT", adminName, cleanId, "Deleted account $cleanId")
         return Pair(true, "Account $cleanId deleted permanently.")
     }
@@ -914,7 +1237,7 @@ object SchoolRepository {
         val cleanReason = reason.trim()
         if (cleanReason.isBlank()) return false
         val newLeave = LeaveRequest(
-            leaveId = "leave_${System.currentTimeMillis()}",
+            leaveId = nextId("leave"),
             studentId = studentId,
             studentName = studentName,
             className = className,
@@ -934,6 +1257,10 @@ object SchoolRepository {
 
     fun updateLeaveStatus(leaveId: String, newStatus: String, performedBy: String) {
         if (!isStaffSession()) return
+        if (newStatus !in setOf("APPROVED", "REJECTED")) return
+        val existing = _leaveRequests.value.find { it.leaveId == leaveId } ?: return
+        // Match server-side terminal-state rule: non-Admin Teachers can only decide PENDING leaves
+        if (!isAdminSession() && existing.status != "PENDING") return
         _leaveRequests.value = _leaveRequests.value.map { leave ->
             if (leave.leaveId == leaveId) leave.copy(status = newStatus, reviewedBy = performedBy) else leave
         }
@@ -961,7 +1288,7 @@ object SchoolRepository {
             return Pair(false, "Please enter a reason for leave.")
         }
         val newLeave = TeacherLeaveRequest(
-            leaveId = "tleave_${System.currentTimeMillis()}",
+            leaveId = nextId("tleave"),
             teacherId = teacherId.ifBlank { "t_$teacherLoginId" },
             teacherName = teacherName.trim().ifBlank { "Teacher" },
             teacherLoginId = teacherLoginId.trim().uppercase(),
@@ -980,6 +1307,7 @@ object SchoolRepository {
 
     fun updateTeacherLeaveStatus(leaveId: String, newStatus: String, performedBy: String): Boolean {
         if (_currentUser.value?.role != UserRole.SUPER_ADMIN) return false
+        if (newStatus !in setOf("APPROVED", "REJECTED")) return false
         _teacherLeaveRequests.value = _teacherLeaveRequests.value.map { leave ->
             if (leave.leaveId == leaveId) leave.copy(status = newStatus, reviewedBy = performedBy) else leave
         }
@@ -1031,7 +1359,7 @@ object SchoolRepository {
     ): Boolean {
         if (!isStaffSession()) return false
         val hw = Homework(
-            homeworkId = "hw_${System.currentTimeMillis()}",
+            homeworkId = nextId("hw"),
             className = className,
             section = section,
             subject = subject.ifBlank { "General" },
@@ -1068,7 +1396,7 @@ object SchoolRepository {
             return Pair(false, "Please enter both diary title and note message.")
         }
         val entry = DiaryEntry(
-            diaryId = "diary_${System.currentTimeMillis()}",
+            diaryId = nextId("diary"),
             className = className.trim().ifBlank { "Class 10" },
             section = section.trim().uppercase().ifBlank { "A" },
             studentId = studentId.trim(),
@@ -1126,7 +1454,7 @@ object SchoolRepository {
         }
         val grade = calculateGrade(obtainedMarks, maxMarks)
         val result = ExamResult(
-            resultId = "res_${System.currentTimeMillis()}",
+            resultId = nextId("res"),
             studentId = student.studentId,
             studentName = student.name,
             examName = cleanExam,
@@ -1150,7 +1478,7 @@ object SchoolRepository {
     fun addNotice(author: String, title: String, content: String, audience: String = "ALL"): Boolean {
         if (!isAdminSession()) return false
         val notice = Notice(
-            noticeId = "n_${System.currentTimeMillis()}",
+            noticeId = nextId("n"),
             title = title,
             content = content,
             targetAudience = audience,
@@ -1173,12 +1501,14 @@ object SchoolRepository {
         photoBase64: String = ""
     ): Boolean {
         if (!isAdminSession()) return false
+        val cleanType = feeType.trim()
+        if (cleanType.isBlank() || amount < 1.0 || amount > 1_000_000.0 || amount.isNaN()) return false
         val record = FeeRecord(
-            feeId = "fee_${System.currentTimeMillis()}",
+            feeId = nextId("fee"),
             studentId = student.studentId,
             studentName = student.name,
             className = "${student.className}-${student.section}",
-            feeType = feeType.trim(),
+            feeType = cleanType,
             totalAmount = amount,
             paidAmount = 0.0,
             dueDate = dueDate.trim(),
@@ -1188,7 +1518,7 @@ object SchoolRepository {
         _fees.value = listOf(record) + _fees.value
         persistState()
         cloudSync?.writeFeeRecord(record)
-        addAuditLog("ADD_FEE", adminName, student.loginId, "Added fee $feeType (₹${amount.toInt()}) for ${student.name}")
+        addAuditLog("ADD_FEE", adminName, student.loginId, "Added fee $cleanType (₹${amount.toInt()}) for ${student.name}")
         return true
     }
 
@@ -1213,7 +1543,7 @@ object SchoolRepository {
 
     fun addAuditLog(action: String, performedBy: String, targetUser: String, details: String) {
         val log = AuditLog(
-            logId = "log_${System.currentTimeMillis()}_${(100..999).random()}",
+            logId = nextId("log"),
             action = action,
             performedBy = performedBy,
             targetUser = targetUser,
@@ -1250,6 +1580,23 @@ object SchoolRepository {
         val passObj = JSONObject()
         passwordHashes.forEach { (k, v) -> passObj.put(k, v) }
         editor.putString(KEY_PASSWORDS, passObj.toString())
+
+        // Cryptographic credential keys
+        val credObj = JSONObject()
+        accountCredentialKeys.forEach { (k, v) -> credObj.put(k, v) }
+        editor.putString(KEY_CRED_KEYS, credObj.toString())
+
+        // Persisted login brute-force lockouts
+        val lockObj = JSONObject()
+        val allLockedIds = (failedAttempts.keys + lockoutTime.keys)
+        allLockedIds.forEach { id ->
+            val entry = JSONObject().apply {
+                put("attempts", failedAttempts[id] ?: 0)
+                put("until", lockoutTime[id] ?: 0L)
+            }
+            lockObj.put(id, entry)
+        }
+        editor.putString(KEY_LOCKOUTS, lockObj.toString())
 
         // Students
         val stuArr = JSONArray()
@@ -1481,10 +1828,48 @@ object SchoolRepository {
                 val keys = obj.keys()
                 while (keys.hasNext()) {
                     val k = keys.next()
-                    passwordHashes[k.trim().replace(" ", "").uppercase()] = obj.getString(k)
+                    val cleanKey = k.trim().replace(" ", "").uppercase()
+                    val hash = obj.getString(k)
+                    passwordHashes[cleanKey] = hash
+                    if (!accountCredentialKeys.containsKey(cleanKey)) {
+                        accountCredentialKeys[cleanKey] = deriveCredentialKey(cleanKey, hash)
+                    }
                 }
                 if (!passwordHashes.containsKey(ADMIN_LOGIN_ID)) {
-                    passwordHashes[ADMIN_LOGIN_ID] = hashPassword(ADMIN_LOGIN_ID, ADMIN_DEFAULT_PASS)
+                    val admHash = hashPassword(ADMIN_LOGIN_ID, ADMIN_DEFAULT_PASS)
+                    passwordHashes[ADMIN_LOGIN_ID] = admHash
+                    accountCredentialKeys[ADMIN_LOGIN_ID] = deriveCredentialKey(ADMIN_LOGIN_ID, admHash)
+                }
+            }
+        }
+
+        runCatching {
+            sp.getString(KEY_CRED_KEYS, null)?.let { json ->
+                val obj = JSONObject(json)
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    accountCredentialKeys[k.trim().replace(" ", "").uppercase()] = obj.getString(k)
+                }
+            }
+        }
+
+        runCatching {
+            sp.getString(KEY_LOCKOUTS, null)?.let { json ->
+                val obj = JSONObject(json)
+                val now = System.currentTimeMillis()
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val entry = obj.optJSONObject(k) ?: continue
+                    val until = entry.optLong("until", 0L)
+                    val attempts = entry.optInt("attempts", 0)
+                    if (until > now) {
+                        lockoutTime[k] = until
+                        failedAttempts[k] = attempts.coerceAtLeast(5)
+                    } else if (until == 0L && attempts > 0) {
+                        failedAttempts[k] = attempts
+                    }
                 }
             }
         }

@@ -25,6 +25,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.SchoolRepository
+import com.example.data.UserRole
 import com.example.ui.components.AttachedPhotoThumbnail
 import com.example.ui.components.FullScreenPhotoDialog
 
@@ -39,10 +40,19 @@ fun TeacherDashboardScreen(onLogout: () -> Unit) {
     val examResults by SchoolRepository.exams.collectAsState()
     val leaveRequests by SchoolRepository.leaveRequests.collectAsState()
     val teacherLeaves by SchoolRepository.teacherLeaveRequests.collectAsState()
+    val lastSyncError by SchoolRepository.lastSyncError.collectAsState()
 
+    if (currentUser?.role != UserRole.TEACHER) {
+        LaunchedEffect(currentUser?.role) {
+            onLogout()
+        }
+        return
+    }
+
+    // Strict isolation: ONLY match the logged-in teacher's own profile
     val teacher = teachers.find {
         it.loginId.equals(currentUser?.loginId, ignoreCase = true)
-    } ?: teachers.firstOrNull()
+    }
 
     val teacherName = teacher?.name ?: currentUser?.name ?: "Teacher"
     val teacherId = teacher?.teacherId ?: currentUser?.uid ?: "t_self"
@@ -207,6 +217,39 @@ fun TeacherDashboardScreen(onLogout: () -> Unit) {
                 .padding(innerPadding)
                 .background(MaterialTheme.colorScheme.background)
         ) {
+            if (lastSyncError != null) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            Icons.Default.Warning,
+                            contentDescription = "Sync Warning",
+                            tint = MaterialTheme.colorScheme.error
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Cloud sync warning: $lastSyncError",
+                            modifier = Modifier.weight(1f),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                        IconButton(onClick = { SchoolRepository.clearLastSyncError() }) {
+                            Icon(
+                                Icons.Default.Close,
+                                contentDescription = "Dismiss sync warning",
+                                tint = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                        }
+                    }
+                }
+            }
             // Teacher Identity Banner
             Card(
                 modifier = Modifier

@@ -20,8 +20,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.SchoolRepository
+import com.example.data.UserRole
 import com.example.ui.components.AttachedPhotoThumbnail
 import com.example.ui.components.FullScreenPhotoDialog
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -33,9 +35,21 @@ fun ParentDashboardScreen(onLogout: () -> Unit) {
     val examResults by SchoolRepository.exams.collectAsState()
     val diaryEntries by SchoolRepository.diaryEntries.collectAsState()
     val feeRecords by SchoolRepository.fees.collectAsState()
+    val scope = rememberCoroutineScope()
 
-    val child = students.find { it.studentId == currentUser?.linkedStudentId } ?: students.firstOrNull()
+    if (currentUser?.role != UserRole.PARENT) {
+        LaunchedEffect(currentUser?.role) {
+            onLogout()
+        }
+        return
+    }
+
+    // Strict isolation: ONLY resolve the student explicitly linked to this Parent account
+    val child = students.find {
+        !currentUser?.linkedStudentId.isNullOrBlank() && it.studentId == currentUser?.linkedStudentId
+    }
     if (child == null) {
+        var isRetrying by remember { mutableStateOf(false) }
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -51,6 +65,19 @@ fun ParentDashboardScreen(onLogout: () -> Unit) {
                 ) {
                     CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
                     Text("Loading Ward Profile...", fontWeight = FontWeight.SemiBold)
+                    Button(
+                        enabled = !isRetrying,
+                        onClick = {
+                            isRetrying = true
+                            scope.launch {
+                                SchoolRepository.retryActiveUserProfileSync()
+                                isRetrying = false
+                            }
+                        },
+                        modifier = Modifier.testTag("parent_retry_sync_button")
+                    ) {
+                        Text(if (isRetrying) "Syncing..." else "Retry Sync")
+                    }
                     OutlinedButton(onClick = {
                         SchoolRepository.logout()
                         onLogout()

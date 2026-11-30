@@ -28,7 +28,7 @@
     },
     "SchoolAccount": {
       "title": "SchoolAccount",
-      "description": "Admin-created school login account credentials (salted SHA-256 hash, no PII).",
+      "description": "Admin-only school login account registry storing PBKDF2 password hash and active credentialKey.",
       "type": "object",
       "properties": {
         "loginId": { "type": "string" },
@@ -36,7 +36,9 @@
         "role": { "type": "string", "enum": ["SUPER_ADMIN", "TEACHER", "STUDENT", "PARENT"] },
         "status": { "type": "string", "enum": ["ACTIVE", "INACTIVE", "BLOCKED", "SUSPENDED", "PERMANENTLY_DISABLED"] },
         "passwordHash": { "type": "string" },
+        "credentialKey": { "type": "string" },
         "linkedEntityId": { "type": "string" },
+        "classKey": { "type": "string" },
         "ownerUid": { "type": "string" },
         "schoolId": { "type": "string" },
         "createdAt": { "type": "string", "format": "date-time" },
@@ -44,14 +46,33 @@
       },
       "required": ["loginId", "name", "role", "status", "passwordHash", "ownerUid", "schoolId", "createdAt", "updatedAt"]
     },
+    "SchoolCredential": {
+      "title": "SchoolCredential",
+      "description": "Non-enumerable 256-bit credential proof document keyed by derived credentialKey (no password hash stored).",
+      "type": "object",
+      "properties": {
+        "loginId": { "type": "string" },
+        "name": { "type": "string" },
+        "role": { "type": "string", "enum": ["SUPER_ADMIN", "TEACHER", "STUDENT", "PARENT"] },
+        "status": { "type": "string", "enum": ["ACTIVE", "INACTIVE", "BLOCKED", "SUSPENDED", "PERMANENTLY_DISABLED"] },
+        "linkedEntityId": { "type": "string" },
+        "classKey": { "type": "string" },
+        "ownerUid": { "type": "string" },
+        "schoolId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["loginId", "name", "role", "status", "ownerUid", "schoolId", "createdAt", "updatedAt"]
+    },
     "SchoolMember": {
       "title": "SchoolMember",
-      "description": "Binds an authenticated Firebase UID to a verified Admin-created school account.",
+      "description": "Binds an authenticated Firebase UID to a cryptographically verified Admin-created school credential.",
       "type": "object",
       "properties": {
         "userId": { "type": "string" },
         "loginId": { "type": "string" },
         "role": { "type": "string", "enum": ["SUPER_ADMIN", "TEACHER", "STUDENT", "PARENT"] },
+        "credentialKey": { "type": "string" },
         "linkedEntityId": { "type": "string" },
         "classKey": { "type": "string" },
         "createdAt": { "type": "string", "format": "date-time" },
@@ -88,7 +109,7 @@
     },
     "ClassRosterEntry": {
       "title": "ClassRosterEntry",
-      "description": "Non-PII class roster entry used by Teachers for daily attendance and exam result entry.",
+      "description": "Non-PII class roster entry used by Teachers and Admin.",
       "type": "object",
       "properties": {
         "admissionNumber": { "type": "string" },
@@ -321,11 +342,15 @@
     },
     "/school_accounts/{loginId}": {
       "schema": { "$ref": "#/entities/SchoolAccount" },
-      "description": "Admin-managed school login IDs and salted SHA-256 password hashes."
+      "description": "Admin-only school login registry with PBKDF2 password hashes and credentialKey pointers."
+    },
+    "/school_credentials/{credentialKey}": {
+      "schema": { "$ref": "#/entities/SchoolCredential" },
+      "description": "Non-enumerable 256-bit credential proof documents for cryptographic login verification."
     },
     "/school_members/{userId}": {
       "schema": { "$ref": "#/entities/SchoolMember" },
-      "description": "Verified mapping from Firebase Auth UID to Admin-issued school account."
+      "description": "Verified mapping from Firebase Auth UID to an active Admin-issued school credential."
     },
     "/students/{studentId}": {
       "schema": { "$ref": "#/entities/StudentProfile" },
@@ -333,39 +358,39 @@
     },
     "/class_rosters/{studentId}": {
       "schema": { "$ref": "#/entities/ClassRosterEntry" },
-      "description": "Non-PII class roster for Teachers and Admin."
+      "description": "Non-PII class roster strictly for Teachers and Admin."
     },
     "/teachers/{teacherId}": {
       "schema": { "$ref": "#/entities/TeacherDirectory" },
-      "description": "Non-PII teacher academic directory and class teacher assignment."
+      "description": "Non-PII teacher academic directory for verified school members."
     },
     "/homework/{homeworkId}": {
       "schema": { "$ref": "#/entities/Homework" },
-      "description": "Class homework published by Teachers."
+      "description": "Class homework published by Teachers (students strictly isolated to own classKey)."
     },
     "/diary_entries/{diaryId}": {
       "schema": { "$ref": "#/entities/DiaryEntry" },
-      "description": "Daily diary remarks sent by Teachers to classes or students."
+      "description": "Daily diary remarks (students strictly isolated to own class-wide or personal notes)."
     },
     "/exam_results/{resultId}": {
       "schema": { "$ref": "#/entities/ExamResult" },
-      "description": "Exam results published by Teachers."
+      "description": "Exam results published by Teachers (students strictly isolated to own studentId)."
     },
     "/attendance/{recordId}": {
       "schema": { "$ref": "#/entities/AttendanceRecord" },
-      "description": "Daily student attendance records marked by Teachers."
+      "description": "Daily student attendance records (students strictly isolated to own studentId)."
     },
     "/fees/{feeId}": {
       "schema": { "$ref": "#/entities/FeeRecord" },
-      "description": "Student fee records managed by Admin."
+      "description": "Student fee records (strictly Admin or own studentId)."
     },
     "/notices/{noticeId}": {
       "schema": { "$ref": "#/entities/Notice" },
-      "description": "Official school notices published by Admin."
+      "description": "Official school notices for verified school members."
     },
     "/leave_requests/{leaveId}": {
       "schema": { "$ref": "#/entities/LeaveRequest" },
-      "description": "Student leave requests reviewed by Teachers or Admin."
+      "description": "Student leave requests (students strictly isolated to own studentId)."
     },
     "/teacher_leaves/{leaveId}": {
       "schema": { "$ref": "#/entities/TeacherLeaveRequest" },

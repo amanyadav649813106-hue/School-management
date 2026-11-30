@@ -20,6 +20,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -31,10 +32,15 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.credentials.CredentialManager
+import androidx.credentials.exceptions.GetCredentialCancellationException
 import com.example.R
 import com.example.data.LoginResult
 import com.example.data.SchoolRepository
 import com.example.data.UserRole
+import com.example.data.ensureGoogleSession
+import com.google.firebase.Firebase
+import com.google.firebase.auth.auth
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -42,6 +48,8 @@ import kotlinx.coroutines.launch
 fun LoginScreen(
     onLoginSuccess: (UserRole) -> Unit
 ) {
+    val context = LocalContext.current
+    val credentialManager = remember(context) { CredentialManager.create(context) }
     val scope = rememberCoroutineScope()
     var loginId by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
@@ -58,6 +66,27 @@ fun LoginScreen(
         errorMessage = null
         isLoggingIn = true
         scope.launch {
+            // Ensure Firebase backend is connected so Admin-created IDs verify cleanly against server
+            if (Firebase.auth.currentUser == null) {
+                val authRes = ensureGoogleSession(context, credentialManager)
+                val fbUser = authRes.getOrNull()
+                if (fbUser != null) {
+                    SchoolRepository.attachFirestoreSession(
+                        uid = fbUser.uid,
+                        email = fbUser.email,
+                        displayName = fbUser.displayName
+                    )
+                } else {
+                    isLoggingIn = false
+                    val err = authRes.exceptionOrNull()
+                    errorMessage = if (err is GetCredentialCancellationException) {
+                        "Device verification was cancelled. Please select your Google account to log in securely."
+                    } else {
+                        "Could not connect to school server. Please check internet and Google account, then try again."
+                    }
+                    return@launch
+                }
+            }
             val result = SchoolRepository.loginWithCloudSync(loginId, password)
             isLoggingIn = false
             when (result) {

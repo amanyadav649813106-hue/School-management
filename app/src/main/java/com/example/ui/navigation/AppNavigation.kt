@@ -67,6 +67,7 @@ fun AppNavigation() {
     }
 
     val navController = rememberNavController()
+    val currentUser by SchoolRepository.currentUser.collectAsStateWithLifecycle()
     val startDestination = remember {
         when (SchoolRepository.currentUser.value?.role) {
             UserRole.SUPER_ADMIN -> Screen.AdminDashboard.route
@@ -99,40 +100,48 @@ fun AppNavigation() {
             )
         }
         composable(Screen.AdminDashboard.route) {
-            AdminDashboardScreen(
-                onLogout = {
-                    navController.navigate(Screen.Login.route) {
-                        popUpTo(Screen.AdminDashboard.route) { inclusive = true }
+            key(currentUser?.loginId ?: "none") {
+                AdminDashboardScreen(
+                    onLogout = {
+                        navController.navigate(Screen.Login.route) {
+                            popUpTo(Screen.AdminDashboard.route) { inclusive = true }
+                        }
                     }
-                }
-            )
+                )
+            }
         }
         composable(Screen.TeacherDashboard.route) {
-            TeacherDashboardScreen(
-                onLogout = {
-                    navController.navigate(Screen.Login.route) {
-                        popUpTo(Screen.TeacherDashboard.route) { inclusive = true }
+            key(currentUser?.loginId ?: "none") {
+                TeacherDashboardScreen(
+                    onLogout = {
+                        navController.navigate(Screen.Login.route) {
+                            popUpTo(Screen.TeacherDashboard.route) { inclusive = true }
+                        }
                     }
-                }
-            )
+                )
+            }
         }
         composable(Screen.StudentDashboard.route) {
-            StudentDashboardScreen(
-                onLogout = {
-                    navController.navigate(Screen.Login.route) {
-                        popUpTo(Screen.StudentDashboard.route) { inclusive = true }
+            key(currentUser?.loginId ?: "none") {
+                StudentDashboardScreen(
+                    onLogout = {
+                        navController.navigate(Screen.Login.route) {
+                            popUpTo(Screen.StudentDashboard.route) { inclusive = true }
+                        }
                     }
-                }
-            )
+                )
+            }
         }
         composable(Screen.ParentDashboard.route) {
-            ParentDashboardScreen(
-                onLogout = {
-                    navController.navigate(Screen.Login.route) {
-                        popUpTo(Screen.ParentDashboard.route) { inclusive = true }
+            key(currentUser?.loginId ?: "none") {
+                ParentDashboardScreen(
+                    onLogout = {
+                        navController.navigate(Screen.Login.route) {
+                            popUpTo(Screen.ParentDashboard.route) { inclusive = true }
+                        }
                     }
-                }
-            )
+                )
+            }
         }
     }
 }

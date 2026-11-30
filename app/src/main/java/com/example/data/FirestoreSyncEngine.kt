@@ -18,13 +18,14 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 
-data class CloudSchoolAccount(
+data class CloudSchoolCredential(
+    val credentialKey: String,
     val loginId: String,
     val name: String,
     val role: UserRole,
     val status: AccountStatus,
-    val passwordHash: String,
-    val linkedEntityId: String?
+    val linkedEntityId: String?,
+    val classKey: String?
 )
 
 class FirestoreSyncEngine(
@@ -39,18 +40,25 @@ class FirestoreSyncEngine(
     companion object {
         const val SCHOOL_ID = "ideal_public_school_patna"
         const val BOOTSTRAP_ADMIN_EMAIL = "amanyadav649813106@gmail.com"
+        private val HEX64_REGEX = Regex("^[a-fA-F0-9]{64}$")
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val listeners = mutableListOf<ListenerRegistration>()
+    private val scopedListeners = mutableListOf<ListenerRegistration>()
     private var studentProfileListener: ListenerRegistration? = null
     private var attachedUid: String? = null
+    private var cachedCallbacks: SessionCallbacks? = null
 
     private val _cloudConnected = MutableStateFlow(false)
     val cloudConnected: StateFlow<Boolean> = _cloudConnected.asStateFlow()
 
     private val _lastSyncError = MutableStateFlow<String?>(null)
     val lastSyncError: StateFlow<String?> = _lastSyncError.asStateFlow()
+
+    fun clearLastSyncError() {
+        _lastSyncError.value = null
+    }
 
     private fun currentUid(): String? = try {
         Firebase.auth.currentUser?.uid
@@ -60,7 +68,7 @@ class FirestoreSyncEngine(
 
     private fun requireUserId(): String {
         return currentUid()
-            ?: throw IllegalStateException("User must be signed in with Google before accessing Firestore.")
+            ?: throw IllegalStateException("User must be signed in before accessing Firestore.")
     }
 
     fun isBootstrappedAdmin(): Boolean {
@@ -68,12 +76,23 @@ class FirestoreSyncEngine(
         return u.email.equals(BOOTSTRAP_ADMIN_EMAIL, ignoreCase = true) && u.isEmailVerified
     }
 
-    private val scopedListeners = mutableListOf<ListenerRegistration>()
-    private var cachedCallbacks: SessionCallbacks? = null
+    suspend fun isAuthorizedAdmin(): Boolean {
+        if (isBootstrappedAdmin()) return true
+        val uid = currentUid() ?: return false
+        return try {
+            db.collection("admins").document(uid).get().await().exists()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
+        }
+    }
 
     private data class SessionCallbacks(
         val uid: String,
         val onRosterSynced: (List<Student>) -> Unit,
+        val onTeachersSynced: (List<Teacher>) -> Unit,
+        val onNoticesSynced: (List<Notice>) -> Unit,
         val onHomeworkSynced: (List<Homework>) -> Unit,
         val onDiarySynced: (List<DiaryEntry>) -> Unit,
         val onExamsSynced: (List<ExamResult>) -> Unit,
@@ -162,13 +181,65 @@ class FirestoreSyncEngine(
         }
     }
 
+    private fun parseTeacherDocs(docs: List<DocumentSnapshot>): List<Teacher> {
+        return docs.map { doc ->
+            val classes = (doc.get("assignedClasses") as? List<*>)?.mapNotNull { it as? String } ?: emptyList()
+            val subjects = (doc.get("assignedSubjects") as? List<*>)?.mapNotNull { it as? String } ?: emptyList()
+            Teacher(
+                teacherId = doc.id,
+                name = doc.getString("name").orEmpty(),
+                email = "",
+                mobileNumber = "",
+                assignedClasses = classes,
+                assignedSubjects = subjects,
+                classTeacherOf = doc.getString("classTeacherOf")?.ifBlank { null },
+                loginId = doc.getString("loginId").orEmpty(),
+                status = parseAccountStatus(doc.getString("status"))
+            )
+        }
+    }
+
+    private fun parseNoticeDocs(docs: List<DocumentSnapshot>): List<Notice> {
+        return docs.sortedByDescending {
+            it.getTimestamp("createdAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)?.seconds ?: 0L
+        }.map { doc ->
+            Notice(
+                noticeId = doc.id,
+                title = doc.getString("title").orEmpty(),
+                content = doc.getString("content").orEmpty(),
+                targetAudience = doc.getString("targetAudience") ?: "ALL",
+                date = doc.getString("date").orEmpty(),
+                author = doc.getString("author").orEmpty()
+            )
+        }
+    }
+
+    fun clearScopedListeners() {
+        scopedListeners.forEach { it.remove() }
+        scopedListeners.clear()
+        studentProfileListener?.remove()
+        studentProfileListener = null
+    }
+
+    fun clearSchoolMemberSession() {
+        scope.launch {
+            val uid = currentUid() ?: return@launch
+            try {
+                db.collection("school_members").document(uid).delete().await()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Ignore if already absent
+            }
+        }
+    }
+
     fun scopeListenersForRole(role: UserRole, linkedStudentId: String?, classKey: String?) {
         val cb = cachedCallbacks ?: return
         val uid = currentUid() ?: return
         if (uid != cb.uid) return
 
-        scopedListeners.forEach { it.remove() }
-        scopedListeners.clear()
+        clearScopedListeners()
 
         fun addScoped(path: String, query: com.google.firebase.firestore.Query, onDocs: (List<DocumentSnapshot>) -> Unit) {
             val reg = query.addSnapshotListener { snapshot, error ->
@@ -184,23 +255,66 @@ class FirestoreSyncEngine(
             scopedListeners.add(reg)
         }
 
+        // Verified school members & Admin can observe teacher directory & official notices
+        addScoped("teachers", db.collection("teachers").whereEqualTo("schoolId", SCHOOL_ID)) { docs ->
+            cb.onTeachersSynced(parseTeacherDocs(docs))
+        }
+        addScoped("notices", db.collection("notices").whereEqualTo("schoolId", SCHOOL_ID)) { docs ->
+            cb.onNoticesSynced(parseNoticeDocs(docs))
+        }
+
         if (role == UserRole.STUDENT || role == UserRole.PARENT) {
             val sid = linkedStudentId.orEmpty()
             val cKey = classKey.orEmpty()
+
+            // Merge class-wide diary (studentId == "") and personal diary (studentId == sid)
+            // using two server-enforced queries matching firestore.rules
+            var classDiaryDocs = emptyList<DocumentSnapshot>()
+            var personalDiaryDocs = emptyList<DocumentSnapshot>()
+            fun emitMergedDiary() {
+                val mergedById = LinkedHashMap<String, DocumentSnapshot>()
+                (classDiaryDocs + personalDiaryDocs).forEach { mergedById[it.id] = it }
+                cb.onDiarySynced(parseDiaryDocs(mergedById.values.toList()))
+            }
+
             if (cKey.isNotBlank()) {
-                addScoped("homework", db.collection("homework").whereEqualTo("schoolId", SCHOOL_ID).whereEqualTo("classKey", cKey)) { docs ->
+                addScoped(
+                    "homework",
+                    db.collection("homework").whereEqualTo("schoolId", SCHOOL_ID).whereEqualTo("classKey", cKey)
+                ) { docs ->
                     cb.onHomeworkSynced(parseHomeworkDocs(docs))
                 }
-                addScoped("diary_entries", db.collection("diary_entries").whereEqualTo("schoolId", SCHOOL_ID).whereEqualTo("classKey", cKey)) { docs ->
-                    val filtered = parseDiaryDocs(docs).filter { it.studentId.isBlank() || it.studentId == sid }
-                    cb.onDiarySynced(filtered)
+                addScoped(
+                    "diary_entries_class",
+                    db.collection("diary_entries")
+                        .whereEqualTo("schoolId", SCHOOL_ID)
+                        .whereEqualTo("classKey", cKey)
+                        .whereEqualTo("studentId", "")
+                ) { docs ->
+                    classDiaryDocs = docs
+                    emitMergedDiary()
                 }
             }
             if (sid.isNotBlank()) {
-                addScoped("exam_results", db.collection("exam_results").whereEqualTo("schoolId", SCHOOL_ID).whereEqualTo("studentId", sid)) { docs ->
+                addScoped(
+                    "diary_entries_personal",
+                    db.collection("diary_entries")
+                        .whereEqualTo("schoolId", SCHOOL_ID)
+                        .whereEqualTo("studentId", sid)
+                ) { docs ->
+                    personalDiaryDocs = docs
+                    emitMergedDiary()
+                }
+                addScoped(
+                    "exam_results",
+                    db.collection("exam_results").whereEqualTo("schoolId", SCHOOL_ID).whereEqualTo("studentId", sid)
+                ) { docs ->
                     cb.onExamsSynced(parseExamDocs(docs))
                 }
-                addScoped("attendance", db.collection("attendance").whereEqualTo("schoolId", SCHOOL_ID).whereEqualTo("studentId", sid)) { docs ->
+                addScoped(
+                    "attendance",
+                    db.collection("attendance").whereEqualTo("schoolId", SCHOOL_ID).whereEqualTo("studentId", sid)
+                ) { docs ->
                     val list = docs.sortedByDescending {
                         it.getTimestamp("updatedAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)?.seconds ?: 0L
                     }.map { doc ->
@@ -216,10 +330,16 @@ class FirestoreSyncEngine(
                     }
                     cb.onAttendanceSynced(list)
                 }
-                addScoped("fees", db.collection("fees").whereEqualTo("schoolId", SCHOOL_ID).whereEqualTo("studentId", sid)) { docs ->
+                addScoped(
+                    "fees",
+                    db.collection("fees").whereEqualTo("schoolId", SCHOOL_ID).whereEqualTo("studentId", sid)
+                ) { docs ->
                     cb.onFeesSynced(parseFeeDocs(docs))
                 }
-                addScoped("leave_requests", db.collection("leave_requests").whereEqualTo("schoolId", SCHOOL_ID).whereEqualTo("studentId", sid)) { docs ->
+                addScoped(
+                    "leave_requests",
+                    db.collection("leave_requests").whereEqualTo("schoolId", SCHOOL_ID).whereEqualTo("studentId", sid)
+                ) { docs ->
                     val list = docs.sortedByDescending {
                         it.getTimestamp("createdAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)?.seconds ?: 0L
                     }.map { doc ->
@@ -282,8 +402,11 @@ class FirestoreSyncEngine(
                 }
                 cb.onAttendanceSynced(list)
             }
-            addScoped("fees", db.collection("fees").whereEqualTo("schoolId", SCHOOL_ID)) { docs ->
-                cb.onFeesSynced(parseFeeDocs(docs))
+            // Financial privacy: Only SUPER_ADMIN listens to school-wide fee records
+            if (role == UserRole.SUPER_ADMIN) {
+                addScoped("fees", db.collection("fees").whereEqualTo("schoolId", SCHOOL_ID)) { docs ->
+                    cb.onFeesSynced(parseFeeDocs(docs))
+                }
             }
             addScoped("leave_requests", db.collection("leave_requests").whereEqualTo("schoolId", SCHOOL_ID)) { docs ->
                 val list = docs.sortedByDescending {
@@ -304,7 +427,7 @@ class FirestoreSyncEngine(
                 }
                 cb.onLeavesSynced(list)
             }
-            val tLeaveQuery = if (isBootstrappedAdmin()) {
+            val tLeaveQuery = if (role == UserRole.SUPER_ADMIN) {
                 db.collection("teacher_leaves")
             } else {
                 db.collection("teacher_leaves").whereEqualTo("applicantUid", uid)
@@ -336,7 +459,9 @@ class FirestoreSyncEngine(
         email: String?,
         displayName: String?,
         defaultAdminHash: String,
-        onUsersSynced: (List<User>, Map<String, String>) -> Unit,
+        defaultAdminCredentialKey: String,
+        deriveCredentialKeyFn: (String, String) -> String,
+        onUsersSynced: (List<User>, Map<String, String>, Map<String, String>) -> Unit,
         onStudentsSynced: (List<Student>) -> Unit,
         onRosterSynced: (List<Student>) -> Unit,
         onTeachersSynced: (List<Teacher>) -> Unit,
@@ -351,7 +476,7 @@ class FirestoreSyncEngine(
         onAuditLogsSynced: (List<AuditLog>) -> Unit
     ) {
         if (uid.isBlank() || currentUid() != uid) return
-        if (attachedUid == uid && listeners.isNotEmpty()) return
+        if (attachedUid == uid && _cloudConnected.value) return
         detachListeners()
         attachedUid = uid
         _lastSyncError.value = null
@@ -359,6 +484,8 @@ class FirestoreSyncEngine(
         cachedCallbacks = SessionCallbacks(
             uid = uid,
             onRosterSynced = onRosterSynced,
+            onTeachersSynced = onTeachersSynced,
+            onNoticesSynced = onNoticesSynced,
             onHomeworkSynced = onHomeworkSynced,
             onDiarySynced = onDiarySynced,
             onExamsSynced = onExamsSynced,
@@ -373,44 +500,8 @@ class FirestoreSyncEngine(
         scope.launch {
             ensureUserProfileDoc(uid, email, displayName)
             if (adminSession) {
-                ensureAdminBootstrapDocs(uid, email, defaultAdminHash)
+                ensureAdminBootstrapDocs(uid, email, defaultAdminHash, defaultAdminCredentialKey)
             }
-        }
-
-        // Public non-PII teacher directory & notices (needed for all school roles)
-        addQueryListener("teachers", db.collection("teachers").whereEqualTo("schoolId", SCHOOL_ID), uid) { docs ->
-            val list = docs.map { doc ->
-                val classes = (doc.get("assignedClasses") as? List<*>)?.mapNotNull { it as? String } ?: emptyList()
-                val subjects = (doc.get("assignedSubjects") as? List<*>)?.mapNotNull { it as? String } ?: emptyList()
-                Teacher(
-                    teacherId = doc.id,
-                    name = doc.getString("name").orEmpty(),
-                    email = "",
-                    mobileNumber = "",
-                    assignedClasses = classes,
-                    assignedSubjects = subjects,
-                    classTeacherOf = doc.getString("classTeacherOf")?.ifBlank { null },
-                    loginId = doc.getString("loginId").orEmpty(),
-                    status = parseAccountStatus(doc.getString("status"))
-                )
-            }
-            onTeachersSynced(list)
-        }
-
-        addQueryListener("notices", db.collection("notices").whereEqualTo("schoolId", SCHOOL_ID), uid) { docs ->
-            val list = docs.sortedByDescending {
-                it.getTimestamp("createdAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)?.seconds ?: 0L
-            }.map { doc ->
-                Notice(
-                    noticeId = doc.id,
-                    title = doc.getString("title").orEmpty(),
-                    content = doc.getString("content").orEmpty(),
-                    targetAudience = doc.getString("targetAudience") ?: "ALL",
-                    date = doc.getString("date").orEmpty(),
-                    author = doc.getString("author").orEmpty()
-                )
-            }
-            onNoticesSynced(list)
         }
 
         // Admin-only collections + immediate full school sync for bootstrapped Admin
@@ -419,16 +510,20 @@ class FirestoreSyncEngine(
             addQueryListener("school_accounts", db.collection("school_accounts"), uid) { docs ->
                 val users = mutableListOf<User>()
                 val hashes = mutableMapOf<String, String>()
+                val credKeys = mutableMapOf<String, String>()
                 docs.forEach { doc ->
                     val loginId = doc.getString("loginId") ?: doc.id
+                    val canonicalId = loginId.trim().replace(" ", "").uppercase()
                     val role = parseUserRole(doc.getString("role"))
                     val status = parseAccountStatus(doc.getString("status"))
                     val hash = doc.getString("passwordHash").orEmpty()
                     val linkedId = doc.getString("linkedEntityId")?.ifBlank { null }
+                    val classKey = doc.getString("classKey")?.ifBlank { null }
+                    val storedCredKey = doc.getString("credentialKey")?.ifBlank { null }
                     users.add(
                         User(
-                            uid = "u_$loginId",
-                            loginId = loginId,
+                            uid = "u_$canonicalId",
+                            loginId = canonicalId,
                             name = doc.getString("name").orEmpty(),
                             role = role,
                             status = status,
@@ -436,10 +531,25 @@ class FirestoreSyncEngine(
                         )
                     )
                     if (hash.length == 64) {
-                        hashes[loginId.trim().replace(" ", "").uppercase()] = hash
+                        hashes[canonicalId] = hash
+                        val resolvedKey = storedCredKey ?: deriveCredentialKeyFn(canonicalId, hash)
+                        credKeys[canonicalId] = resolvedKey
+                        // Seamlessly migrate legacy school_accounts lacking /school_credentials/{key}
+                        if (storedCredKey == null) {
+                            migrateLegacyAccountCredential(
+                                uid = uid,
+                                loginId = canonicalId,
+                                name = doc.getString("name").orEmpty().ifBlank { canonicalId },
+                                role = role,
+                                status = status,
+                                linkedEntityId = linkedId,
+                                classKey = classKey,
+                                credentialKey = resolvedKey
+                            )
+                        }
                     }
                 }
-                onUsersSynced(users, hashes)
+                onUsersSynced(users, hashes, credKeys)
             }
 
             addQueryListener("students", db.collection("students"), uid) { docs ->
@@ -466,6 +576,48 @@ class FirestoreSyncEngine(
         }
 
         _cloudConnected.value = true
+    }
+
+    private fun migrateLegacyAccountCredential(
+        uid: String,
+        loginId: String,
+        name: String,
+        role: UserRole,
+        status: AccountStatus,
+        linkedEntityId: String?,
+        classKey: String?,
+        credentialKey: String
+    ) {
+        scope.launch {
+            try {
+                val batch = db.batch()
+                val credPayload = mapOf(
+                    "loginId" to loginId,
+                    "name" to name.take(120),
+                    "role" to role.name,
+                    "status" to status.name,
+                    "linkedEntityId" to linkedEntityId?.ifBlank { null },
+                    "classKey" to classKey?.ifBlank { null },
+                    "ownerUid" to uid,
+                    "schoolId" to SCHOOL_ID,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                ).filterValues { it != null }
+                batch.set(db.collection("school_credentials").document(credentialKey), credPayload)
+                batch.update(
+                    db.collection("school_accounts").document(loginId),
+                    mapOf(
+                        "credentialKey" to credentialKey,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+                batch.commit().await()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                handleFirestoreError(e, OperationType.WRITE, "school_credentials/$credentialKey")
+            }
+        }
     }
 
     fun observeSingleStudentProfile(studentId: String, onStudentLoaded: (Student) -> Unit) {
@@ -501,13 +653,21 @@ class FirestoreSyncEngine(
         }
     }
 
-    fun deleteAccountDocs(loginId: String, studentId: String?, teacherId: String?) {
+    fun deleteAccountDocs(
+        loginId: String,
+        credentialKey: String?,
+        studentId: String?,
+        teacherId: String?
+    ) {
         scope.launch {
             if (currentUid() == null) return@launch
             val path = "school_accounts/$loginId"
             try {
                 val batch = db.batch()
                 batch.delete(db.collection("school_accounts").document(loginId))
+                if (!credentialKey.isNullOrBlank() && HEX64_REGEX.matches(credentialKey)) {
+                    batch.delete(db.collection("school_credentials").document(credentialKey))
+                }
                 if (!studentId.isNullOrBlank()) {
                     batch.delete(db.collection("students").document(studentId))
                     batch.delete(db.collection("class_rosters").document(studentId))
@@ -528,10 +688,7 @@ class FirestoreSyncEngine(
     fun detachListeners() {
         listeners.forEach { it.remove() }
         listeners.clear()
-        scopedListeners.forEach { it.remove() }
-        scopedListeners.clear()
-        studentProfileListener?.remove()
-        studentProfileListener = null
+        clearScopedListeners()
         cachedCallbacks = null
         attachedUid = null
         _cloudConnected.value = false
@@ -588,7 +745,12 @@ class FirestoreSyncEngine(
         }
     }
 
-    private suspend fun ensureAdminBootstrapDocs(uid: String, email: String?, defaultAdminHash: String) {
+    private suspend fun ensureAdminBootstrapDocs(
+        uid: String,
+        email: String?,
+        defaultAdminHash: String,
+        defaultAdminCredentialKey: String
+    ) {
         try {
             val adminRef = db.collection("admins").document(uid)
             if (!adminRef.get().await().exists()) {
@@ -601,18 +763,32 @@ class FirestoreSyncEngine(
             }
             val admAccRef = db.collection("school_accounts").document("ADM001")
             if (!admAccRef.get().await().exists()) {
+                val batch = db.batch()
                 val accPayload = mapOf(
                     "loginId" to "ADM001",
                     "name" to "Super Admin (Ideal Public School)",
                     "role" to UserRole.SUPER_ADMIN.name,
                     "status" to AccountStatus.ACTIVE.name,
                     "passwordHash" to defaultAdminHash,
+                    "credentialKey" to defaultAdminCredentialKey,
                     "ownerUid" to uid,
                     "schoolId" to SCHOOL_ID,
                     "createdAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
-                admAccRef.set(accPayload).await()
+                val credPayload = mapOf(
+                    "loginId" to "ADM001",
+                    "name" to "Super Admin (Ideal Public School)",
+                    "role" to UserRole.SUPER_ADMIN.name,
+                    "status" to AccountStatus.ACTIVE.name,
+                    "ownerUid" to uid,
+                    "schoolId" to SCHOOL_ID,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                batch.set(admAccRef, accPayload)
+                batch.set(db.collection("school_credentials").document(defaultAdminCredentialKey), credPayload)
+                batch.commit().await()
             }
         } catch (e: CancellationException) {
             throw e
@@ -621,22 +797,26 @@ class FirestoreSyncEngine(
         }
     }
 
-    suspend fun fetchSchoolAccount(cleanLoginId: String): Result<CloudSchoolAccount?> {
-        val path = "school_accounts/$cleanLoginId"
+    suspend fun fetchSchoolCredential(credentialKey: String): Result<CloudSchoolCredential?> {
+        if (!HEX64_REGEX.matches(credentialKey)) {
+            return Result.success(null)
+        }
+        val path = "school_credentials/$credentialKey"
         return try {
             requireUserId()
-            val doc = db.collection("school_accounts").document(cleanLoginId).get().await()
+            val doc = db.collection("school_credentials").document(credentialKey).get().await()
             if (!doc.exists()) {
                 Result.success(null)
             } else {
                 Result.success(
-                    CloudSchoolAccount(
-                        loginId = doc.getString("loginId") ?: doc.id,
+                    CloudSchoolCredential(
+                        credentialKey = credentialKey,
+                        loginId = doc.getString("loginId").orEmpty(),
                         name = doc.getString("name").orEmpty(),
                         role = parseUserRole(doc.getString("role")),
                         status = parseAccountStatus(doc.getString("status")),
-                        passwordHash = doc.getString("passwordHash").orEmpty(),
-                        linkedEntityId = doc.getString("linkedEntityId")?.ifBlank { null }
+                        linkedEntityId = doc.getString("linkedEntityId")?.ifBlank { null },
+                        classKey = doc.getString("classKey")?.ifBlank { null }
                     )
                 )
             }
@@ -651,6 +831,7 @@ class FirestoreSyncEngine(
     suspend fun upsertSchoolMember(
         loginId: String,
         role: UserRole,
+        credentialKey: String?,
         linkedEntityId: String?,
         classKey: String?
     ): Result<Unit> {
@@ -660,11 +841,13 @@ class FirestoreSyncEngine(
             path = "school_members/$uid"
             val docRef = db.collection("school_members").document(uid)
             val snap = docRef.get().await()
+            val validCredKey = credentialKey?.takeIf { HEX64_REGEX.matches(it) }
             if (!snap.exists()) {
                 val payload = mapOf(
                     "userId" to uid,
                     "loginId" to loginId,
                     "role" to role.name,
+                    "credentialKey" to validCredKey,
                     "linkedEntityId" to linkedEntityId?.ifBlank { null },
                     "classKey" to classKey?.ifBlank { null },
                     "createdAt" to FieldValue.serverTimestamp(),
@@ -675,6 +858,7 @@ class FirestoreSyncEngine(
                 val updateMap = mutableMapOf<String, Any?>(
                     "loginId" to loginId,
                     "role" to role.name,
+                    "credentialKey" to validCredKey,
                     "linkedEntityId" to linkedEntityId?.ifBlank { null },
                     "classKey" to classKey?.ifBlank { null },
                     "updatedAt" to FieldValue.serverTimestamp()
@@ -693,7 +877,8 @@ class FirestoreSyncEngine(
     fun writeStudentAndAccount(
         student: Student,
         classKey: String,
-        passwordHash: String
+        passwordHash: String,
+        credentialKey: String
     ) {
         scope.launch {
             val uid = currentUid() ?: return@launch
@@ -705,13 +890,29 @@ class FirestoreSyncEngine(
                     "role" to UserRole.STUDENT.name,
                     "status" to student.status.name,
                     "passwordHash" to passwordHash,
+                    "credentialKey" to credentialKey,
                     "linkedEntityId" to student.studentId,
+                    "classKey" to classKey.take(32),
                     "ownerUid" to uid,
                     "schoolId" to SCHOOL_ID,
                     "createdAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
                 batch.set(db.collection("school_accounts").document(student.loginId), accPayload)
+
+                val credPayload = mapOf(
+                    "loginId" to student.loginId,
+                    "name" to student.name.take(120),
+                    "role" to UserRole.STUDENT.name,
+                    "status" to student.status.name,
+                    "linkedEntityId" to student.studentId,
+                    "classKey" to classKey.take(32),
+                    "ownerUid" to uid,
+                    "schoolId" to SCHOOL_ID,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                batch.set(db.collection("school_credentials").document(credentialKey), credPayload)
 
                 val studentPayload = mapOf(
                     "admissionNumber" to student.admissionNumber.take(64),
@@ -763,7 +964,9 @@ class FirestoreSyncEngine(
 
     fun writeTeacherAndAccount(
         teacher: Teacher,
+        classKey: String?,
         passwordHash: String,
+        credentialKey: String,
         clearedTeacherIds: List<String>
     ) {
         scope.launch {
@@ -776,13 +979,29 @@ class FirestoreSyncEngine(
                     "role" to UserRole.TEACHER.name,
                     "status" to teacher.status.name,
                     "passwordHash" to passwordHash,
+                    "credentialKey" to credentialKey,
                     "linkedEntityId" to teacher.teacherId,
+                    "classKey" to classKey?.take(32)?.ifBlank { null },
                     "ownerUid" to uid,
                     "schoolId" to SCHOOL_ID,
                     "createdAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp()
-                )
+                ).filterValues { it != null }
                 batch.set(db.collection("school_accounts").document(teacher.loginId), accPayload)
+
+                val credPayload = mapOf(
+                    "loginId" to teacher.loginId,
+                    "name" to teacher.name.take(120),
+                    "role" to UserRole.TEACHER.name,
+                    "status" to teacher.status.name,
+                    "linkedEntityId" to teacher.teacherId,
+                    "classKey" to classKey?.take(32)?.ifBlank { null },
+                    "ownerUid" to uid,
+                    "schoolId" to SCHOOL_ID,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                ).filterValues { it != null }
+                batch.set(db.collection("school_credentials").document(credentialKey), credPayload)
 
                 val teacherPayload = mapOf(
                     "name" to teacher.name.take(120),
@@ -818,25 +1037,45 @@ class FirestoreSyncEngine(
         loginId: String,
         parentName: String,
         linkedStudentId: String,
-        passwordHash: String
+        classKey: String?,
+        passwordHash: String,
+        credentialKey: String
     ) {
         scope.launch {
             val uid = currentUid() ?: return@launch
             val path = "school_accounts/$loginId"
             try {
-                val payload = mapOf(
+                val batch = db.batch()
+                val accPayload = mapOf(
                     "loginId" to loginId,
                     "name" to parentName.take(120),
                     "role" to UserRole.PARENT.name,
                     "status" to AccountStatus.ACTIVE.name,
                     "passwordHash" to passwordHash,
+                    "credentialKey" to credentialKey,
                     "linkedEntityId" to linkedStudentId,
+                    "classKey" to classKey?.take(32)?.ifBlank { null },
                     "ownerUid" to uid,
                     "schoolId" to SCHOOL_ID,
                     "createdAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp()
-                )
-                db.collection("school_accounts").document(loginId).set(payload).await()
+                ).filterValues { it != null }
+                batch.set(db.collection("school_accounts").document(loginId), accPayload)
+
+                val credPayload = mapOf(
+                    "loginId" to loginId,
+                    "name" to parentName.take(120),
+                    "role" to UserRole.PARENT.name,
+                    "status" to AccountStatus.ACTIVE.name,
+                    "linkedEntityId" to linkedStudentId,
+                    "classKey" to classKey?.take(32)?.ifBlank { null },
+                    "ownerUid" to uid,
+                    "schoolId" to SCHOOL_ID,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                ).filterValues { it != null }
+                batch.set(db.collection("school_credentials").document(credentialKey), credPayload)
+                batch.commit().await()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -846,17 +1085,48 @@ class FirestoreSyncEngine(
         }
     }
 
-    fun updateAccountPasswordHash(loginId: String, newHash: String) {
+    fun updateAccountPasswordHash(
+        loginId: String,
+        newHash: String,
+        newCredentialKey: String,
+        oldCredentialKey: String?,
+        accountName: String,
+        role: UserRole,
+        status: AccountStatus,
+        linkedEntityId: String?,
+        classKey: String?
+    ) {
         scope.launch {
-            if (currentUid() == null) return@launch
+            val uid = currentUid() ?: return@launch
             val path = "school_accounts/$loginId"
             try {
-                db.collection("school_accounts").document(loginId).update(
+                val batch = db.batch()
+                batch.update(
+                    db.collection("school_accounts").document(loginId),
                     mapOf(
                         "passwordHash" to newHash,
+                        "credentialKey" to newCredentialKey,
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
-                ).await()
+                )
+                val newCredPayload = mapOf(
+                    "loginId" to loginId,
+                    "name" to accountName.take(120),
+                    "role" to role.name,
+                    "status" to status.name,
+                    "linkedEntityId" to linkedEntityId?.ifBlank { null },
+                    "classKey" to classKey?.take(32)?.ifBlank { null },
+                    "ownerUid" to uid,
+                    "schoolId" to SCHOOL_ID,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                ).filterValues { it != null }
+                batch.set(db.collection("school_credentials").document(newCredentialKey), newCredPayload)
+
+                if (!oldCredentialKey.isNullOrBlank() && oldCredentialKey != newCredentialKey && HEX64_REGEX.matches(oldCredentialKey)) {
+                    batch.delete(db.collection("school_credentials").document(oldCredentialKey))
+                }
+                batch.commit().await()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -869,6 +1139,7 @@ class FirestoreSyncEngine(
     fun updateAccountStatus(
         loginId: String,
         newStatus: AccountStatus,
+        credentialKey: String?,
         studentId: String?,
         teacherId: String?
     ) {
@@ -882,6 +1153,9 @@ class FirestoreSyncEngine(
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
                 batch.update(db.collection("school_accounts").document(loginId), updateMap)
+                if (!credentialKey.isNullOrBlank() && HEX64_REGEX.matches(credentialKey)) {
+                    batch.update(db.collection("school_credentials").document(credentialKey), updateMap)
+                }
                 if (!studentId.isNullOrBlank()) {
                     batch.update(db.collection("students").document(studentId), updateMap)
                     batch.update(db.collection("class_rosters").document(studentId), updateMap)
@@ -901,7 +1175,10 @@ class FirestoreSyncEngine(
 
     fun updateTeacherClassAssignment(
         teacherId: String,
+        teacherLoginId: String?,
+        credentialKey: String?,
         classSection: String,
+        classKey: String,
         assignedClasses: List<String>,
         clearedTeacherIds: List<String>
     ) {
@@ -918,6 +1195,18 @@ class FirestoreSyncEngine(
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
                 )
+                if (!teacherLoginId.isNullOrBlank()) {
+                    batch.update(
+                        db.collection("school_accounts").document(teacherLoginId),
+                        mapOf("classKey" to classKey.take(32), "updatedAt" to FieldValue.serverTimestamp())
+                    )
+                }
+                if (!credentialKey.isNullOrBlank() && HEX64_REGEX.matches(credentialKey)) {
+                    batch.update(
+                        db.collection("school_credentials").document(credentialKey),
+                        mapOf("classKey" to classKey.take(32), "updatedAt" to FieldValue.serverTimestamp())
+                    )
+                }
                 clearedTeacherIds.forEach { oldId ->
                     batch.update(
                         db.collection("teachers").document(oldId),

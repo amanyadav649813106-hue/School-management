@@ -48,6 +48,15 @@ fun AdminDashboardScreen(onLogout: () -> Unit) {
     val teacherLeaveRequests by SchoolRepository.teacherLeaveRequests.collectAsState()
     val fees by SchoolRepository.fees.collectAsState()
     val auditLogs by SchoolRepository.auditLogs.collectAsState()
+    val isDefaultAdminPwd by SchoolRepository.isDefaultAdminPasswordActive.collectAsState()
+    val lastSyncError by SchoolRepository.lastSyncError.collectAsState()
+
+    if (currentUser?.role != UserRole.SUPER_ADMIN) {
+        LaunchedEffect(currentUser?.role) {
+            onLogout()
+        }
+        return
+    }
 
     val adminName = currentUser?.name ?: "Super Admin"
 
@@ -232,6 +241,40 @@ fun AdminDashboardScreen(onLogout: () -> Unit) {
                 .padding(innerPadding)
                 .background(MaterialTheme.colorScheme.background)
         ) {
+            if (lastSyncError != null) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            Icons.Default.Warning,
+                            contentDescription = "Sync Warning",
+                            tint = MaterialTheme.colorScheme.error
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Cloud sync warning: $lastSyncError",
+                            modifier = Modifier.weight(1f),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                        IconButton(onClick = { SchoolRepository.clearLastSyncError() }) {
+                            Icon(
+                                Icons.Default.Close,
+                                contentDescription = "Dismiss sync warning",
+                                tint = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                        }
+                    }
+                }
+            }
+
             if (feedbackBanner != null) {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
@@ -262,6 +305,59 @@ fun AdminDashboardScreen(onLogout: () -> Unit) {
                             .padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
+                        if (isDefaultAdminPwd) {
+                            item {
+                                Card(
+                                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                                    shape = RoundedCornerShape(16.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("admin_default_password_warning")
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(16.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Icon(
+                                                Icons.Default.Security,
+                                                contentDescription = "Security Alert",
+                                                tint = MaterialTheme.colorScheme.error
+                                            )
+                                            Spacer(modifier = Modifier.width(8.dp))
+                                            Text(
+                                                text = "Security Alert: Change Default Admin Password",
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = MaterialTheme.colorScheme.onErrorContainer
+                                            )
+                                        }
+                                        Text(
+                                            text = "You are currently using the default setup password. Change it to a strong private password before sharing the app with teachers or students.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onErrorContainer
+                                        )
+                                        Button(
+                                            onClick = {
+                                                adminCurrentPwd = ""
+                                                adminNewPwd = ""
+                                                adminConfirmPwd = ""
+                                                adminPwdError = null
+                                                showChangeAdminPwdDialog = true
+                                            },
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = MaterialTheme.colorScheme.error,
+                                                contentColor = MaterialTheme.colorScheme.onError
+                                            ),
+                                            modifier = Modifier.testTag("admin_warning_change_password_button")
+                                        ) {
+                                            Text("Change Password Now")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         item {
                             Card(
                                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
